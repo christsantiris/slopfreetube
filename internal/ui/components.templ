@@ -229,7 +229,7 @@ templ WorkspaceShell(data PageData) {
 				type="button"
 				hx-post="/mine"
 				hx-include="#filter-form"
-				hx-target="#mine-status"
+				hx-target="#workspace-shell"
 				hx-swap="innerHTML"
 				hx-disabled-elt="this"
 				class="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-red-900/30 transition hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
@@ -246,7 +246,7 @@ templ WorkspaceShell(data PageData) {
 						<circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
 						<path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
 					</svg>
-					<span>Mining…</span>
+					<span>Mining Stage 1 & 2…</span>
 				</span>
 			</button>
 		</form>
@@ -266,16 +266,23 @@ templ WorkspaceShell(data PageData) {
 }
 
 templ MineStatusBanner(status MineStatus) {
-	<div class="rounded-2xl border border-zinc-700/80 bg-[#181818] px-4 py-3.5 text-sm text-zinc-200">
+	<div class={ "rounded-2xl border px-4 py-3.5 text-sm " + mineStatusClass(status.Kind) }>
 		<div class="flex items-start justify-between gap-4">
-			<div class="space-y-1">
+			<div class="space-y-1.5">
 				<p class="font-semibold text-white">{ status.Title }</p>
-				<p class="text-xs leading-relaxed text-zinc-400">{ status.Detail }</p>
+				<p class="text-xs leading-relaxed text-zinc-300">{ status.Detail }</p>
+				if len(status.Warnings) > 0 {
+					<ul class="space-y-0.5 pt-1 text-[11px] text-amber-300/90">
+						for _, warn := range status.Warnings {
+							<li>• { warn }</li>
+						}
+					</ul>
+				}
 			</div>
 			<button
 				type="button"
 				onclick="this.closest('#mine-status').innerHTML = ''"
-				class="rounded-lg px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+				class="shrink-0 rounded-lg px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
 			>
 				Dismiss
 			</button>
@@ -592,4 +599,15 @@ func savedIconFill(saved bool) string {
 		return "currentColor"
 	}
 	return "none"
+}
+
+func mineStatusClass(kind string) string {
+	switch kind {
+	case "success":
+		return "border-emerald-500/35 bg-emerald-500/10 text-emerald-100"
+	case "error":
+		return "border-red-500/40 bg-red-500/10 text-red-100"
+	default:
+		return "border-zinc-700/80 bg-[#181818] text-zinc-200"
+	}
 }

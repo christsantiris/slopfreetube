@@ -90,4 +90,16 @@ func TestHomeHealthTopicSaveHideAndPlayerModal(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Building an 8-bit breadboard computer!") {
 		t.Fatalf("POST /channels/hide did not remove channel video from feed")
 	}
+
+	// 7. POST /mine with multiple topics unselected prompts cleanly.
+	form2 := url.Values{"name": {"Woodworking"}}
+	req = httptest.NewRequest(http.MethodPost, "/topics", strings.NewReader(form2.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mine", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Choose a topic to mine") {
+		t.Fatalf("expected prompt to choose a topic, got code=%d", rec.Code)
+	}
 }

@@ -19,6 +19,7 @@ type MineStatus struct {
 	Kind          string // "info", "success", "error"
 	Title         string
 	Detail        string
+	Warnings      []string
 	HasGeminiKey  bool
 	HasYouTubeKey bool
 }

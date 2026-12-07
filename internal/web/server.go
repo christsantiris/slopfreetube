@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"slopfreetube/internal/config"
 	"slopfreetube/internal/db"
+	"slopfreetube/internal/pipeline"
 	"slopfreetube/internal/ui"
 )
 
@@ -20,6 +20,7 @@ import (
 type Server struct {
 	cfg       config.Config
 	store     *db.Store
+	miner     *pipeline.Miner
 	staticDir string
 	mux       *http.ServeMux
 }
@@ -29,6 +30,7 @@ func NewServer(cfg config.Config, store *db.Store, staticDir string) *Server {
 	s := &Server{
 		cfg:       cfg,
 		store:     store,
+		miner:     pipeline.NewMiner(cfg, store),
 		staticDir: staticDir,
 		mux:       http.NewServeMux(),
 	}
@@ -273,34 +275,99 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	filter := s.parseFilter(r)
 
-	// Brief delay so you can visually verify the HTMX loading indicator right now.
-	time.Sleep(350 * time.Millisecond)
+	renderWithStatus := func(status ui.MineStatus) {
+		data, err := s.buildPageData(r.Context(), filter, "", &status)
+		if err != nil {
+			http.Error(w, "failed to reload workspace", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = ui.WorkspaceShell(data).Render(r.Context(), w)
+	}
 
-	topicLabel := "All Topics"
+	// Resolve which topic to mine.
+	var targetTopic db.Topic
 	if filter.TopicID > 0 {
-		if t, err := s.store.GetTopic(r.Context(), filter.TopicID); err == nil {
-			topicLabel = fmt.Sprintf("%q", t.Name)
+		t, err := s.store.GetTopic(r.Context(), filter.TopicID)
+		if err != nil {
+			renderWithStatus(ui.MineStatus{
+				Kind:   "error",
+				Title:  "Selected topic not found",
+				Detail: "Please select an existing topic chip above and try again.",
+			})
+			return
+		}
+		targetTopic = t
+	} else {
+		topics, err := s.store.ListTopics(r.Context())
+		if err != nil || len(topics) == 0 {
+			renderWithStatus(ui.MineStatus{
+				Kind:   "info",
+				Title:  "Add a topic first",
+				Detail: "Type an interest in the top-right box (e.g., Woodworking, Analog Synthesizers, Vintage Watches), click + Add, and then click Mine New Videos.",
+			})
+			return
+		}
+		if len(topics) == 1 {
+			targetTopic = topics[0]
+			filter.TopicID = targetTopic.ID
+		} else {
+			renderWithStatus(ui.MineStatus{
+				Kind:   "info",
+				Title:  "Choose a topic to mine",
+				Detail: "Click one of your topic chips above (instead of All Topics) so we mine fresh videos specifically for that interest without wasting API quota.",
+			})
+			return
 		}
 	}
 
-	status := ui.MineStatus{
-		Kind:          "info",
-		Title:         fmt.Sprintf("Mining pipeline ready to wire up for %s", topicLabel),
-		HasGeminiKey:  s.cfg.HasGeminiKey(),
-		HasYouTubeKey: s.cfg.HasYouTubeKey(),
+	result, err := s.miner.RunStage1And2(r.Context(), pipeline.MineRequest{
+		Topic:              targetTopic,
+		MaxSubs:            filter.MaxSubs,
+		MinDurationSeconds: filter.MinMinutes * 60,
+		MaxResults:         15,
+	})
+	if err != nil {
+		renderWithStatus(ui.MineStatus{
+			Kind:   "error",
+			Title:  fmt.Sprintf("Mining failed for %q", targetTopic.Name),
+			Detail: err.Error(),
+		})
+		return
 	}
 
-	switch {
-	case !s.cfg.HasGeminiKey() || !s.cfg.HasYouTubeKey():
-		status.Detail = "Note: One or both API keys are still missing in .env. Fill in GEMINI_API_KEY and YOUTUBE_API_KEY before we wire live Stage 1 & Stage 2 discovery in the next milestone."
-	case filter.TopicID == 0:
-		status.Detail = fmt.Sprintf("Both API keys are detected from .env! Next milestone will hook this button into parallel Gemini Search grounding + YouTube Data API v3 outlier crawling (≤ %s, ≥ %d min). Tip: add and select a topic chip first so we know what to mine.", ui.FormatSubscribers(filter.MaxSubs), filter.MinMinutes)
-	default:
-		status.Detail = fmt.Sprintf("Both API keys are detected from .env! Next milestone will run Stage 1 (Gemini + YouTube) and Stage 2 metadata filtering for %s (≤ %s, ≥ %d min) right from this button.", topicLabel, ui.FormatSubscribers(filter.MaxSubs), filter.MinMinutes)
+	st := result.Stats
+	modelNote := ""
+	if st.DiscoveryModelUsed != "" {
+		modelNote = fmt.Sprintf(" (Gemini model: %s)", st.DiscoveryModelUsed)
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = ui.MineStatusBanner(status).Render(r.Context(), w)
+	detail := fmt.Sprintf(
+		"Stage 1 found %d off-platform links (Track A%s) + %d YouTube candidates (Track B) = %d unique. Stage 2 dropped %d over %s, %d Shorts/too short (< %d min), %d content farms, %d hidden channels, and %d unavailable. Saved %d real videos to SQLite!",
+		st.TrackACount, modelNote, st.TrackBCount, st.UniqueCandidates,
+		st.DroppedOverSubs, ui.FormatSubscribers(filter.MaxSubs),
+		st.DroppedTooShort, filter.MinMinutes,
+		st.DroppedContentFarm, st.DroppedHidden, st.DroppedUnavailable,
+		st.SavedCount,
+	)
+
+	kind := "success"
+	title := fmt.Sprintf("Mined %d videos for %q (Stage 1 & 2 complete)", st.SavedCount, targetTopic.Name)
+	if st.SavedCount == 0 {
+		kind = "info"
+		title = fmt.Sprintf("No new videos survived Stage 2 filters for %q", targetTopic.Name)
+		detail += " Try raising Max Subscribers slightly or broadening your topic wording."
+	}
+
+	// Ensure SavedOnly is turned off so newly mined videos are visible right away.
+	filter.SavedOnly = false
+
+	renderWithStatus(ui.MineStatus{
+		Kind:     kind,
+		Title:    title,
+		Detail:   detail,
+		Warnings: st.Warnings,
+	})
 }
 
 func (s *Server) parseFilter(r *http.Request) ui.FilterState {

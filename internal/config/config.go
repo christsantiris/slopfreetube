@@ -9,13 +9,15 @@ import (
 
 // Config holds runtime settings loaded from .env and environment variables.
 type Config struct {
-	Port              string
-	DBPath            string
-	GeminiAPIKey      string
-	YouTubeAPIKey     string
-	DefaultMaxSubs    int
-	DefaultMinMinutes int
-	AuditBatchSize    int
+	Port                 string
+	DBPath               string
+	GeminiAPIKey         string
+	YouTubeAPIKey        string
+	GeminiDiscoveryModel string
+	GeminiAuditModel     string
+	DefaultMaxSubs       int
+	DefaultMinMinutes    int
+	AuditBatchSize       int
 }
 
 // Load reads .env (if present) and returns the application configuration.
@@ -34,14 +36,26 @@ func Load() Config {
 		dbPath = "slopfreetube.db"
 	}
 
+	discoveryModel := strings.TrimSpace(os.Getenv("GEMINI_DISCOVERY_MODEL"))
+	if discoveryModel == "" {
+		discoveryModel = "gemini-4-neon"
+	}
+
+	auditModel := strings.TrimSpace(os.Getenv("GEMINI_AUDIT_MODEL"))
+	if auditModel == "" {
+		auditModel = "gemini-4-neon"
+	}
+
 	return Config{
-		Port:              port,
-		DBPath:            dbPath,
-		GeminiAPIKey:      strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
-		YouTubeAPIKey:     strings.TrimSpace(os.Getenv("YOUTUBE_API_KEY")),
-		DefaultMaxSubs:    50000,
-		DefaultMinMinutes: 5,
-		AuditBatchSize:    10,
+		Port:                 port,
+		DBPath:               dbPath,
+		GeminiAPIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		YouTubeAPIKey:        strings.TrimSpace(os.Getenv("YOUTUBE_API_KEY")),
+		GeminiDiscoveryModel: discoveryModel,
+		GeminiAuditModel:     auditModel,
+		DefaultMaxSubs:       50000,
+		DefaultMinMinutes:    5,
+		AuditBatchSize:       10,
 	}
 }
 
