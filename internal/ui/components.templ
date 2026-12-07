@@ -1,0 +1,595 @@
+package ui
+
+import (
+	"fmt"
+	"strconv"
+
+	"slopfreetube/internal/db"
+)
+
+templ HomePage(data PageData) {
+	@Layout("SlopFreeTube — Human-Made YouTube Discovery") {
+		<div class="flex min-h-screen flex-col">
+			@Header(data)
+			<main class="mx-auto w-full max-w-[1600px] flex-1 px-4 pb-16 pt-5 sm:px-6 lg:px-8">
+				<div id="workspace-shell" class="space-y-5">
+					@WorkspaceShell(data)
+				</div>
+			</main>
+		</div>
+	}
+}
+
+templ Header(data PageData) {
+	<header class="sticky top-0 z-30 border-b border-zinc-800/90 bg-[#0f0f0f]/95 backdrop-blur">
+		<div class="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6 lg:px-8">
+			<!-- Brand -->
+			<a href="/" class="flex items-center gap-3 group">
+				<div class="flex h-9 w-11 items-center justify-center rounded-xl bg-red-600 shadow-lg shadow-red-900/30 transition group-hover:bg-red-500">
+					<svg class="h-5 w-5 text-white" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+						<path d="M8 5.14v14l11-7-11-7z"></path>
+					</svg>
+				</div>
+				<div>
+					<div class="flex items-center gap-2">
+						<span class="text-lg font-bold tracking-tight text-white">SlopFreeTube</span>
+						<span class="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-300">
+							Anti-Slop
+						</span>
+					</div>
+					<p class="text-xs text-zinc-400">Small creators • Zero Shorts • Human-verified</p>
+				</div>
+			</a>
+			<!-- Right controls: API readiness + Hidden Channels button -->
+			<div class="flex items-center gap-2.5 text-xs">
+				<div class="hidden items-center gap-2 rounded-lg border border-zinc-800 bg-[#181818] px-3 py-1.5 sm:flex" title="API keys detected from .env">
+					<span class="flex items-center gap-1.5">
+						if data.HasGeminiKey {
+							<span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+							<span class="text-zinc-300">Gemini</span>
+						} else {
+							<span class="h-2 w-2 rounded-full bg-amber-400"></span>
+							<span class="text-amber-300">Gemini key missing</span>
+						}
+					</span>
+					<span class="text-zinc-700">|</span>
+					<span class="flex items-center gap-1.5">
+						if data.HasYouTubeKey {
+							<span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+							<span class="text-zinc-300">YouTube</span>
+						} else {
+							<span class="h-2 w-2 rounded-full bg-amber-400"></span>
+							<span class="text-amber-300">YouTube key missing</span>
+						}
+					</span>
+				</div>
+				<button
+					type="button"
+					hx-get="/channels/hidden"
+					hx-target="#modal-root"
+					hx-swap="innerHTML"
+					class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#181818] px-3 py-1.5 font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-[#222222] hover:text-white cursor-pointer"
+				>
+					<svg class="h-3.5 w-3.5 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+						<path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+						<line x1="1" y1="1" x2="23" y2="23"></line>
+					</svg>
+					<span>Hidden</span>
+					<span id="hidden-count-badge" class="rounded-full bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">
+						{ strconv.Itoa(data.HiddenCount) }
+					</span>
+				</button>
+			</div>
+		</div>
+	</header>
+}
+
+// WorkspaceShell renders the Topic Manager, Filter Bar, Mine Status Banner, and Video Feed together.
+templ WorkspaceShell(data PageData) {
+	<!-- Row 1: Topic Chips + Add Topic Form -->
+	<section class="rounded-2xl border border-zinc-800/90 bg-[#161616] p-4 shadow-sm">
+		<div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+			<!-- Topic Chips -->
+			<div class="flex flex-wrap items-center gap-2">
+				<button
+					type="button"
+					hx-get={ fmt.Sprintf("/feed?topic_id=0&max_subs=%d&min_minutes=%d&saved=%t", data.Filter.MaxSubs, data.Filter.MinMinutes, data.Filter.SavedOnly) }
+					hx-target="#workspace-shell"
+					hx-swap="innerHTML"
+					class={ "rounded-full px-3.5 py-1.5 text-sm font-medium transition cursor-pointer " + topicChipClass(data.Filter.TopicID == 0) }
+				>
+					All Topics
+				</button>
+				for _, topic := range data.Topics {
+					<div class={ "inline-flex items-center rounded-full text-sm font-medium transition " + topicChipClass(data.Filter.TopicID == topic.ID) }>
+						<button
+							type="button"
+							hx-get={ fmt.Sprintf("/feed?topic_id=%d&max_subs=%d&min_minutes=%d&saved=%t", topic.ID, data.Filter.MaxSubs, data.Filter.MinMinutes, data.Filter.SavedOnly) }
+							hx-target="#workspace-shell"
+							hx-swap="innerHTML"
+							class="py-1.5 pl-3.5 pr-1.5 cursor-pointer"
+						>
+							{ topic.Name }
+						</button>
+						<button
+							type="button"
+							title={ "Remove topic " + topic.Name }
+							hx-delete={ fmt.Sprintf("/topics/%d", topic.ID) }
+							hx-include="#filter-form"
+							hx-target="#workspace-shell"
+							hx-swap="innerHTML"
+							class="mr-1.5 flex h-5 w-5 items-center justify-center rounded-full text-xs opacity-70 transition hover:bg-black/25 hover:opacity-100 cursor-pointer"
+						>
+							×
+						</button>
+					</div>
+				}
+				if len(data.Topics) == 0 {
+					<span class="text-xs text-zinc-400">
+						No topics yet — add your first interest on the right to start curating.
+					</span>
+				}
+			</div>
+			<!-- Add Topic Input -->
+			<form
+				hx-post="/topics"
+				hx-target="#workspace-shell"
+				hx-swap="innerHTML"
+				hx-include="#filter-form"
+				class="flex shrink-0 items-center gap-2"
+			>
+				<input
+					type="text"
+					name="name"
+					placeholder="Add a topic (e.g. Woodworking, Analog Synth)..."
+					required
+					maxlength="60"
+					class="w-full rounded-xl border border-zinc-700/80 bg-[#0f0f0f] px-3.5 py-1.5 text-sm text-white placeholder-zinc-500 outline-none transition focus:border-red-500 sm:w-72"
+				/>
+				<button
+					type="submit"
+					class="shrink-0 rounded-xl bg-zinc-100 px-3.5 py-1.5 text-sm font-semibold text-zinc-950 transition hover:bg-white cursor-pointer"
+				>
+					+ Add
+				</button>
+			</form>
+		</div>
+		if data.TopicError != "" {
+			<p class="mt-2 text-xs text-red-400">{ data.TopicError }</p>
+		}
+	</section>
+
+	<!-- Row 2: Top Filter Bar + Mine New Videos CTA -->
+	<section class="rounded-2xl border border-zinc-800/90 bg-[#161616] p-4 shadow-sm">
+		<form
+			id="filter-form"
+			hx-get="/feed"
+			hx-target="#feed-container"
+			hx-swap="innerHTML"
+			hx-trigger="change"
+			class="flex flex-wrap items-center justify-between gap-4"
+		>
+			<input type="hidden" name="topic_id" value={ strconv.FormatInt(data.Filter.TopicID, 10) }/>
+			<input type="hidden" name="saved" value={ strconv.FormatBool(data.Filter.SavedOnly) }/>
+			<div class="flex flex-wrap items-center gap-5">
+				<!-- Max Subscribers Slider -->
+				<div class="flex items-center gap-3">
+					<label for="max-subs-slider" class="text-xs font-medium uppercase tracking-wider text-zinc-400">
+						Max Subs
+					</label>
+					<input
+						id="max-subs-slider"
+						type="range"
+						name="max_subs"
+						min="1000"
+						max="500000"
+						step="1000"
+						value={ strconv.Itoa(data.Filter.MaxSubs) }
+						oninput="document.getElementById('max-subs-value').textContent = formatSubsLabel(this.value)"
+						class="sft-slider h-1.5 w-36 cursor-pointer rounded-lg bg-zinc-700 sm:w-44"
+					/>
+					<span id="max-subs-value" class="min-w-[82px] rounded-md bg-zinc-800 px-2 py-1 text-center text-xs font-semibold text-zinc-200">
+						{ "≤ " + FormatSubscribers(data.Filter.MaxSubs) }
+					</span>
+				</div>
+				<!-- Min Video Length Filter -->
+				<div class="flex items-center gap-2.5">
+					<label for="min-minutes-select" class="text-xs font-medium uppercase tracking-wider text-zinc-400">
+						Min Length
+					</label>
+					<select
+						id="min-minutes-select"
+						name="min_minutes"
+						class="rounded-xl border border-zinc-700/80 bg-[#0f0f0f] px-3 py-1.5 text-sm text-zinc-100 outline-none transition focus:border-red-500 cursor-pointer"
+					>
+						for _, mins := range []int{5, 10, 15, 20, 30, 60} {
+							<option value={ strconv.Itoa(mins) } selected?={ data.Filter.MinMinutes == mins }>
+								{ fmt.Sprintf("≥ %d min (no Shorts)", mins) }
+							</option>
+						}
+					</select>
+				</div>
+				<!-- Saved View Toggle -->
+				<button
+					type="button"
+					hx-get={ fmt.Sprintf("/feed?topic_id=%d&max_subs=%d&min_minutes=%d&saved=%t", data.Filter.TopicID, data.Filter.MaxSubs, data.Filter.MinMinutes, !data.Filter.SavedOnly) }
+					hx-target="#workspace-shell"
+					hx-swap="innerHTML"
+					class={ "inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-sm font-medium transition cursor-pointer " + savedToggleClass(data.Filter.SavedOnly) }
+				>
+					<svg class="h-4 w-4" viewBox="0 0 24 24" fill={ savedIconFill(data.Filter.SavedOnly) } stroke="currentColor" stroke-width="2">
+						<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+					</svg>
+					<span>Saved</span>
+				</button>
+			</div>
+			<!-- Mine New Videos Button with HTMX Loading Indicator -->
+			<button
+				type="button"
+				hx-post="/mine"
+				hx-include="#filter-form"
+				hx-target="#mine-status"
+				hx-swap="innerHTML"
+				hx-disabled-elt="this"
+				class="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-red-900/30 transition hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+			>
+				<span class="hide-on-request inline-flex items-center gap-2">
+					<svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+						<path d="M21 3v5h-5"></path>
+					</svg>
+					<span>Mine New Videos</span>
+				</span>
+				<span class="htmx-indicator items-center gap-2">
+					<svg class="h-4 w-4 animate-spin" viewBox="0 0 24 24" fill="none">
+						<circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+						<path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+					</svg>
+					<span>Mining…</span>
+				</span>
+			</button>
+		</form>
+	</section>
+
+	<!-- Mine Status Banner Target -->
+	<div id="mine-status">
+		if data.MineStatus != nil {
+			@MineStatusBanner(*data.MineStatus)
+		}
+	</div>
+
+	<!-- Feed Container -->
+	<div id="feed-container">
+		@FeedSection(data)
+	</div>
+}
+
+templ MineStatusBanner(status MineStatus) {
+	<div class="rounded-2xl border border-zinc-700/80 bg-[#181818] px-4 py-3.5 text-sm text-zinc-200">
+		<div class="flex items-start justify-between gap-4">
+			<div class="space-y-1">
+				<p class="font-semibold text-white">{ status.Title }</p>
+				<p class="text-xs leading-relaxed text-zinc-400">{ status.Detail }</p>
+			</div>
+			<button
+				type="button"
+				onclick="this.closest('#mine-status').innerHTML = ''"
+				class="rounded-lg px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white cursor-pointer"
+			>
+				Dismiss
+			</button>
+		</div>
+	</div>
+}
+
+templ FeedSection(data PageData) {
+	<div class="space-y-4">
+		if data.UsingMockData {
+			<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
+				<div class="flex items-center gap-2">
+					<span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-semibold text-sky-300">PREVIEW FEED</span>
+					<span>
+						Showing temporary sample videos so you can test filters, Save for Later, Hide Channel, and inline YouTube playback right now. Live AI-slop mining is wired up next!
+					</span>
+				</div>
+				<span class="font-medium text-sky-300">
+					{ fmt.Sprintf("%d shown", len(data.Videos)) }
+				</span>
+			</div>
+		} else {
+			<div class="flex items-center justify-between text-xs text-zinc-400">
+				<span>
+					Showing <strong class="text-zinc-200">{ strconv.Itoa(len(data.Videos)) }</strong> human-verified videos for <strong class="text-zinc-200">{ data.ActiveTopicName() }</strong>
+				</span>
+			</div>
+		}
+
+		if len(data.Videos) == 0 {
+			<div class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#141414] px-6 py-16 text-center">
+				<div class="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-zinc-800/80 text-zinc-400">
+					<svg class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+						<polygon points="23 7 16 12 23 17 23 7"></polygon>
+						<rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+					</svg>
+				</div>
+				if data.Filter.SavedOnly {
+					<h3 class="text-base font-semibold text-white">No saved videos match these filters</h3>
+					<p class="mt-1 max-w-md text-sm text-zinc-400">
+						Click <strong>Save</strong> on any video card to bookmark it here, or raise your Max Subscribers slider.
+					</p>
+				} else {
+					<h3 class="text-base font-semibold text-white">No videos match your current filters</h3>
+					<p class="mt-1 max-w-md text-sm text-zinc-400">
+						Try raising the <strong>Max Subscribers</strong> slider, lowering <strong>Min Length</strong>, or switching back to <strong>All Topics</strong>.
+					</p>
+				}
+			</div>
+		} else {
+			<div class="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+				for _, video := range data.Videos {
+					@VideoCard(video)
+				}
+			</div>
+		}
+	</div>
+}
+
+templ VideoCard(v db.Video) {
+	<article
+		data-channel-id={ v.ChannelID }
+		class="group flex flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-[#161616] transition hover:border-zinc-700 hover:bg-[#1a1a1a]"
+	>
+		<!-- Clickable 16:9 Thumbnail -> Opens HTMX Embedded YouTube Modal -->
+		<button
+			type="button"
+			hx-get={ "/player/" + v.ID }
+			hx-target="#modal-root"
+			hx-swap="innerHTML"
+			class="relative aspect-video w-full overflow-hidden bg-zinc-900 text-left cursor-pointer"
+		>
+			<img
+				src={ v.ThumbnailURL }
+				alt={ v.Title }
+				loading="lazy"
+				class="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+			/>
+			<!-- Hover Play Overlay -->
+			<div class="absolute inset-0 flex items-center justify-center bg-black/0 transition group-hover:bg-black/35">
+				<div class="flex h-12 w-12 scale-90 items-center justify-center rounded-full bg-red-600/95 text-white opacity-0 shadow-xl transition group-hover:scale-100 group-hover:opacity-100">
+					<svg class="ml-0.5 h-6 w-6" viewBox="0 0 24 24" fill="currentColor">
+						<path d="M8 5.14v14l11-7-11-7z"></path>
+					</svg>
+				</div>
+			</div>
+			<!-- Discovery Badge (Top-Left) -->
+			if v.DiscoveryBadge != "" {
+				<span class={ "absolute left-2.5 top-2.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium backdrop-blur-md " + DiscoveryBadgeClass(v.DiscoverySource) }>
+					{ v.DiscoveryBadge }
+				</span>
+			}
+			<!-- Duration Pill (Bottom-Right) -->
+			<span class="absolute bottom-2 right-2 rounded-md bg-black/85 px-1.5 py-0.5 font-mono text-xs font-semibold text-white">
+				{ FormatDuration(v.DurationSeconds) }
+			</span>
+		</button>
+
+		<!-- Card Body -->
+		<div class="flex flex-1 flex-col justify-between gap-3 p-3.5">
+			<div class="space-y-2">
+				<!-- Title -->
+				<button
+					type="button"
+					hx-get={ "/player/" + v.ID }
+					hx-target="#modal-root"
+					hx-swap="innerHTML"
+					class="line-clamp-2 text-left text-[15px] font-semibold leading-snug text-zinc-100 transition hover:text-white cursor-pointer"
+				>
+					{ v.Title }
+				</button>
+				<!-- Channel + Subscribers -->
+				<div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
+					<span class="font-medium text-zinc-300">{ v.ChannelName }</span>
+					<span>•</span>
+					<span class="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] text-zinc-300">
+						{ FormatSubscribers(v.SubscriberCount) }
+					</span>
+				</div>
+				<!-- Gemini One-Line Authenticity Note -->
+				if v.AuthenticityNote != "" {
+					<div class="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-2 text-xs leading-relaxed text-emerald-100/90">
+						<div class="mb-0.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-emerald-400">
+							<span>Authenticity Note</span>
+							if v.AuthenticityScore > 0 {
+								<span>{ fmt.Sprintf("%d%% human", v.AuthenticityScore) }</span>
+							}
+						</div>
+						<p class="line-clamp-2 text-zinc-300">{ v.AuthenticityNote }</p>
+					</div>
+				}
+			</div>
+
+			<!-- Action Buttons: Save for Later + Hide Channel -->
+			<div class="flex items-center justify-between gap-2 border-t border-zinc-800/80 pt-2.5">
+				@SaveButton(v.ID, v.IsSaved)
+				<button
+					type="button"
+					hx-post="/channels/hide"
+					hx-vals={ fmt.Sprintf(`{"channel_id":%q,"channel_name":%q}`, v.ChannelID, v.ChannelName) }
+					hx-include="#filter-form"
+					hx-target="#workspace-shell"
+					hx-swap="innerHTML"
+					title={ "Permanently hide " + v.ChannelName }
+					class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-400 transition hover:bg-zinc-800 hover:text-red-300 cursor-pointer"
+				>
+					<svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<circle cx="12" cy="12" r="10"></circle>
+						<line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line>
+					</svg>
+					<span>Hide Channel</span>
+				</button>
+			</div>
+		</div>
+	</article>
+}
+
+templ SaveButton(videoID string, isSaved bool) {
+	<button
+		type="button"
+		hx-post={ "/videos/" + videoID + "/save" }
+		hx-swap="outerHTML"
+		class={ "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer " + saveBtnClass(isSaved) }
+	>
+		<svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill={ savedIconFill(isSaved) } stroke="currentColor" stroke-width="2">
+			<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
+		</svg>
+		if isSaved {
+			<span>Saved</span>
+		} else {
+			<span>Save for Later</span>
+		}
+	</button>
+}
+
+templ PlayerModal(v db.Video) {
+	<div
+		id="youtube-player-modal"
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+		onclick="if (event.target === this) document.getElementById('modal-root').innerHTML = ''"
+	>
+		<div class="w-full max-w-5xl overflow-hidden rounded-2xl border border-zinc-700/80 bg-[#141414] shadow-2xl">
+			<!-- Modal Header -->
+			<div class="flex items-center justify-between gap-4 border-b border-zinc-800 px-5 py-3.5">
+				<div class="min-w-0">
+					<h2 class="truncate text-base font-semibold text-white">{ v.Title }</h2>
+					<p class="text-xs text-zinc-400">
+						{ v.ChannelName } • { FormatSubscribers(v.SubscriberCount) } • { FormatDuration(v.DurationSeconds) }
+					</p>
+				</div>
+				<button
+					type="button"
+					onclick="document.getElementById('modal-root').innerHTML = ''"
+					class="shrink-0 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 hover:text-white cursor-pointer"
+				>
+					Close (Esc)
+				</button>
+			</div>
+			<!-- Embedded YouTube Player (rel=0, no full page reload) -->
+			<div class="aspect-video w-full bg-black">
+				<iframe
+					class="h-full w-full"
+					src={ fmt.Sprintf("https://www.youtube.com/embed/%s?rel=0&autoplay=1", v.ID) }
+					title={ v.Title }
+					frameborder="0"
+					referrerpolicy="strict-origin-when-cross-origin"
+					allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+					allowfullscreen
+				></iframe>
+			</div>
+			<!-- Footer Metadata + Quick Actions -->
+			<div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800 px-5 py-3.5">
+				<div class="max-w-2xl text-xs text-zinc-300">
+					if v.AuthenticityNote != "" {
+						<span class="font-semibold text-emerald-400">Authenticity Note: </span>
+						<span>{ v.AuthenticityNote }</span>
+					}
+				</div>
+				<div class="flex items-center gap-2">
+					@SaveButton(v.ID, v.IsSaved)
+					<a
+						href={ templ.SafeURL("https://www.youtube.com/watch?v=" + v.ID) }
+						target="_blank"
+						rel="noopener noreferrer"
+						class="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+					>
+						Open on YouTube ↗
+					</a>
+				</div>
+			</div>
+		</div>
+	</div>
+}
+
+templ HiddenChannelsModal(channels []db.HiddenChannel) {
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+		onclick="if (event.target === this) document.getElementById('modal-root').innerHTML = ''"
+	>
+		<div class="w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-700/80 bg-[#161616] shadow-2xl">
+			<div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+				<h2 class="text-base font-semibold text-white">Hidden Channels</h2>
+				<button
+					type="button"
+					onclick="document.getElementById('modal-root').innerHTML = ''"
+					class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700 hover:text-white cursor-pointer"
+				>
+					Close
+				</button>
+			</div>
+			<div class="max-h-96 overflow-y-auto p-5">
+				if len(channels) == 0 {
+					<p class="py-6 text-center text-sm text-zinc-400">
+						You haven't hidden any channels yet.
+					</p>
+				} else {
+					<ul class="divide-y divide-zinc-800">
+						for _, ch := range channels {
+							<li class="flex items-center justify-between gap-3 py-2.5">
+								<div class="min-w-0">
+									<p class="truncate text-sm font-medium text-zinc-100">{ ch.ChannelName }</p>
+									<p class="truncate font-mono text-[11px] text-zinc-500">{ ch.ChannelID }</p>
+								</div>
+								<button
+									type="button"
+									hx-delete={ "/channels/hidden/" + ch.ChannelID }
+									hx-include="#filter-form"
+									hx-target="#workspace-shell"
+									hx-swap="innerHTML"
+									onclick="document.getElementById('modal-root').innerHTML = ''"
+									class="shrink-0 rounded-lg border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:bg-emerald-500/10 hover:text-emerald-300 cursor-pointer"
+								>
+									Restore
+								</button>
+							</li>
+						}
+					</ul>
+				}
+			</div>
+		</div>
+	</div>
+}
+
+// HiddenCountOOB updates the header badge cleanly via HTMX out-of-band swap when hiding/restoring channels.
+templ HiddenCountOOB(count int) {
+	<span id="hidden-count-badge" hx-swap-oob="true" class="rounded-full bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">
+		{ strconv.Itoa(count) }
+	</span>
+}
+
+func topicChipClass(active bool) string {
+	if active {
+		return "bg-white text-zinc-950"
+	}
+	return "bg-zinc-800/90 text-zinc-200 hover:bg-zinc-700/90"
+}
+
+func savedToggleClass(active bool) string {
+	if active {
+		return "border-red-500/60 bg-red-600/20 text-red-200"
+	}
+	return "border-zinc-700/80 bg-[#0f0f0f] text-zinc-300 hover:border-zinc-600 hover:text-white"
+}
+
+func saveBtnClass(saved bool) string {
+	if saved {
+		return "bg-red-600/20 text-red-300 border border-red-500/40 hover:bg-red-600/30"
+	}
+	return "bg-zinc-800/80 text-zinc-200 border border-zinc-700/60 hover:bg-zinc-700 hover:text-white"
+}
+
+func savedIconFill(saved bool) string {
+	if saved {
+		return "currentColor"
+	}
+	return "none"
+}

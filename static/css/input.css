@@ -1,0 +1,28 @@
+@import "tailwindcss";
+@source "../../internal/ui";
+
+/* Smooth dark-mode scrollbars and custom range slider styling */
+@layer base {
+  body {
+    background-color: #0f0f0f;
+    color: #f4f4f5;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+}
+
+/* HTMX loading indicator behavior */
+.htmx-indicator {
+  display: none;
+}
+.htmx-request .htmx-indicator,
+.htmx-request.htmx-indicator {
+  display: inline-flex;
+}
+.htmx-request .hide-on-request {
+  display: none;
+}
+
+/* Custom crimson slider thumb for Max Subscribers */
+input[type="range"].sft-slider {
+  accent-color: #ef4444;
+}

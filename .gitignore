@@ -1,0 +1,21 @@
+# Environment variables & API keys (NEVER commit secrets!)
+.env
+.env.*
+!.env.example
+
+# SQLite database files (including WAL/SHM journal files)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Compiled Go binaries & local standalone CLI binaries
+/slopfreetube
+/bin/
+tailwindcss
+*.exe
+*.out
+
+# macOS Finder metadata
+.DS_Store

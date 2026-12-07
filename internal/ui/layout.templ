@@ -1,0 +1,37 @@
+package ui
+
+templ Layout(title string) {
+	<!DOCTYPE html>
+	<html lang="en" class="dark">
+		<head>
+			<meta charset="UTF-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+			<title>{ title }</title>
+			<link rel="stylesheet" href="/static/css/output.css"/>
+			<script src="/static/js/htmx.min.js" defer></script>
+		</head>
+		<body class="min-h-screen bg-[#0f0f0f] text-zinc-100 antialiased selection:bg-red-600/40 selection:text-white">
+			{ children... }
+			<!-- HTMX Target for Inline YouTube Player Modal & Hidden Channels Drawer -->
+			<div id="modal-root"></div>
+			<script>
+				// Close any open modal cleanly when pressing Escape.
+				document.addEventListener("keydown", function (e) {
+					if (e.key === "Escape") {
+						const root = document.getElementById("modal-root");
+						if (root) root.innerHTML = "";
+					}
+				});
+
+				// Live label formatter for the Max Subscribers slider.
+				function formatSubsLabel(val) {
+					const n = parseInt(val, 10) || 0;
+					if (n >= 1000) {
+						return "≤ " + Math.round(n / 1000) + "K subs";
+					}
+					return "≤ " + n + " subs";
+				}
+			</script>
+		</body>
+	</html>
+}
