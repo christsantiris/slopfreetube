@@ -350,6 +350,7 @@ func (s *Server) handleResetAll(w http.ResponseWriter, r *http.Request) {
 		TopicID:    0,
 		MaxSubs:    s.cfg.DefaultMaxSubs,
 		MinMinutes: s.cfg.DefaultMinMinutes,
+		BatchSize:  s.cfg.AuditBatchSize,
 		SavedOnly:  false,
 	}
 	status := ui.MineStatus{
@@ -421,7 +422,7 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 		Topic:              targetTopic,
 		MaxSubs:            filter.MaxSubs,
 		MinDurationSeconds: filter.MinMinutes * 60,
-		MaxResults:         s.cfg.AuditBatchSize,
+		MaxResults:         filter.BatchSize,
 	})
 	if err != nil {
 		renderWithStatus(ui.MineStatus{
@@ -478,7 +479,11 @@ func (s *Server) parseFilter(r *http.Request) ui.FilterState {
 		TopicID:    0,
 		MaxSubs:    s.cfg.DefaultMaxSubs,
 		MinMinutes: s.cfg.DefaultMinMinutes,
+		BatchSize:  s.cfg.AuditBatchSize,
 		SavedOnly:  false,
+	}
+	if f.BatchSize <= 0 {
+		f.BatchSize = 10
 	}
 
 	if v := r.FormValue("topic_id"); v != "" {
@@ -494,6 +499,14 @@ func (s *Server) parseFilter(r *http.Request) ui.FilterState {
 	if v := r.FormValue("min_minutes"); v != "" {
 		if m, err := strconv.Atoi(v); err == nil && m > 0 {
 			f.MinMinutes = m
+		}
+	}
+	if v := r.FormValue("batch_size"); v != "" {
+		if b, err := strconv.Atoi(v); err == nil {
+			switch b {
+			case 10, 15, 20:
+				f.BatchSize = b
+			}
 		}
 	}
 	if v := r.FormValue("saved"); v != "" {

@@ -55,8 +55,9 @@ func NewYouTubeService(ctx context.Context, apiKey string) (*youtube.Service, er
 	return youtube.NewService(ctx, option.WithAPIKey(apiKey))
 }
 
-// buildRotatingSearchSpecs returns two clean, topic-natural YouTube searches for the given
-// rotating minePass so every click of "Mine New Videos" explores fresh creators and time windows.
+// buildRotatingSearchSpecs returns two clean YouTube searches kept strictly on the user's
+// exact topic (rotating across sort orders, exact-phrase matching, and time windows so
+// multi-word topics like "buying a business" never get hijacked by extra suffix words).
 func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searchSpec {
 	t := strings.TrimSpace(topic)
 
@@ -80,21 +81,23 @@ func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searc
 			},
 		}
 	case 1:
-		// Pass 1: First-person human vlogs & full documentaries on topic.
+		// Pass 1: Proven 1-to-4-year archive directly on topic (great depth without keyword drift).
 		return []searchSpec{
 			{
-				query:          t + " vlog",
-				order:          "relevance",
-				duration:       "medium",
-				maxResults:     35,
-				publishedAfter: now.AddDate(-1, 0, 0),
+				query:           t,
+				order:           "relevance",
+				duration:        "medium",
+				maxResults:      35,
+				publishedAfter:  now.AddDate(-4, 0, 0),
+				publishedBefore: now.AddDate(-1, 0, 0),
 			},
 			{
-				query:          t + " documentary",
-				order:          "relevance",
-				duration:       "long",
-				maxResults:     25,
-				publishedAfter: now.AddDate(-3, 0, 0),
+				query:           t,
+				order:           "relevance",
+				duration:        "long",
+				maxResults:      25,
+				publishedAfter:  now.AddDate(-4, 0, 0),
+				publishedBefore: now.AddDate(-1, 0, 0),
 			},
 		}
 	case 2:
@@ -116,46 +119,47 @@ func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searc
 			},
 		}
 	case 3:
-		// Pass 3: Guides, stories, and behind-the-scenes experiences.
+		// Pass 3: Strong view-count classics directly on topic.
 		return []searchSpec{
 			{
-				query:          t + " guide",
-				order:          "relevance",
+				query:          t,
+				order:          "viewCount",
 				duration:       "medium",
 				maxResults:     35,
 				publishedAfter: now.AddDate(-2, 0, 0),
 			},
 			{
-				query:          t + " experience",
-				order:          "relevance",
+				query:          t,
+				order:          "viewCount",
 				duration:       "long",
 				maxResults:     25,
 				publishedAfter: now.AddDate(-3, 0, 0),
 			},
 		}
 	case 4:
-		// Pass 4: Strong view-count classics from the last 18–36 months.
+		// Pass 4: Exact-quoted phrase search (ideal for multi-word topics like "buying a business").
+		exactQuery := fmt.Sprintf("%q", t)
 		return []searchSpec{
 			{
-				query:          t,
-				order:          "viewCount",
+				query:          exactQuery,
+				order:          "relevance",
 				duration:       "medium",
 				maxResults:     35,
-				publishedAfter: now.AddDate(-1, -6, 0),
+				publishedAfter: now.AddDate(-5, 0, 0),
 			},
 			{
-				query:          t,
-				order:          "viewCount",
+				query:          exactQuery,
+				order:          "relevance",
 				duration:       "long",
 				maxResults:     25,
-				publishedAfter: now.AddDate(-3, 0, 0),
+				publishedAfter: now.AddDate(-5, 0, 0),
 			},
 		}
 	default:
-		// Pass 5+: Step backwards in 6-month historical windows so repeated mining never runs dry.
-		shiftMonths := (minePass - 4) * 6
-		windowEnd := now.AddDate(0, -shiftMonths, 0)
-		windowStart := windowEnd.AddDate(0, -12, 0)
+		// Pass 5+: Step backwards in 12-month historical windows so repeated mining never runs dry.
+		shiftYears := minePass - 3
+		windowEnd := now.AddDate(-shiftYears, 0, 0)
+		windowStart := windowEnd.AddDate(-1, 0, 0)
 		return []searchSpec{
 			{
 				query:           t,

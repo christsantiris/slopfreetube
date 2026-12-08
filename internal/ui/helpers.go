@@ -11,6 +11,7 @@ type FilterState struct {
 	TopicID    int64
 	MaxSubs    int
 	MinMinutes int
+	BatchSize  int
 	SavedOnly  bool
 }
 

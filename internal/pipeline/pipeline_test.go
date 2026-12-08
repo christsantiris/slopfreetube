@@ -136,15 +136,19 @@ func TestFilterAndRank(t *testing.T) {
 
 func TestRotatingSearchSpecsAreTopicNatural(t *testing.T) {
 	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
-	pass0 := buildRotatingSearchSpecs("travel", 0, now)
-	pass1 := buildRotatingSearchSpecs("travel", 1, now)
-	pass5 := buildRotatingSearchSpecs("travel", 5, now)
+	pass0 := buildRotatingSearchSpecs("buying a business", 0, now)
+	pass1 := buildRotatingSearchSpecs("buying a business", 1, now)
+	pass4 := buildRotatingSearchSpecs("buying a business", 4, now)
+	pass5 := buildRotatingSearchSpecs("buying a business", 5, now)
 
-	if len(pass0) != 2 || pass0[0].query != "travel" || pass0[0].order != "relevance" {
+	if len(pass0) != 2 || pass0[0].query != "buying a business" || pass0[0].order != "relevance" {
 		t.Fatalf("unexpected pass 0 specs: %+v", pass0)
 	}
-	if pass1[0].query == pass0[0].query && pass1[0].order == pass0[0].order {
-		t.Fatalf("expected pass 1 to rotate search strategy from pass 0")
+	if pass1[0].query != "buying a business" || pass1[0].publishedBefore.IsZero() {
+		t.Fatalf("expected pass 1 to stay on exact topic with historical window, got %+v", pass1)
+	}
+	if pass4[0].query != `"buying a business"` {
+		t.Fatalf("expected pass 4 to use exact quoted phrase, got %q", pass4[0].query)
 	}
 	if pass5[0].publishedBefore.IsZero() {
 		t.Fatalf("expected pass 5+ to shift historical window with publishedBefore")
