@@ -2,7 +2,7 @@ GO := $(shell command -v go || echo "$(HOME)/.local/go/bin/go")
 TEMPL := $(shell command -v templ || echo "$(HOME)/go/bin/templ")
 TAILWIND := ./bin/tailwindcss
 
-.PHONY: generate css build test run clean
+.PHONY: generate css build test run reset-db clean
 
 generate:
 	$(TEMPL) generate
@@ -18,6 +18,10 @@ test: generate
 
 run: build
 	./slopfreetube
+
+reset-db:
+	rm -f ./slopfreetube.db ./slopfreetube.db-wal ./slopfreetube.db-shm
+	@echo "Local SQLite database cleared."
 
 clean:
 	rm -f ./slopfreetube ./static/css/output.css

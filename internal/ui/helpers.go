@@ -24,6 +24,12 @@ type MineStatus struct {
 	HasYouTubeKey bool
 }
 
+// HistoryModalData bundles watch and search history for the YouTube-style Reset modal.
+type HistoryModalData struct {
+	WatchHistory  []db.WatchHistoryEntry
+	SearchHistory []db.SearchHistoryEntry
+}
+
 // PageData bundles everything needed to render the full SlopFreeTube page or feed partial.
 type PageData struct {
 	Topics        []db.Topic

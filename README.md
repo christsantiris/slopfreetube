@@ -32,10 +32,11 @@ make run
 - `make run` — Regenerate templates, compile Tailwind CSS v4, build `./slopfreetube`, and start the server.
 - `make build` — Compile everything without starting the server.
 - `make test` — Run all SQLite, pipeline, and HTTP tests.
+- `make reset-db` — Delete local SQLite database files from the CLI (stop the server first).
 - `make clean` — Remove the compiled binary and generated CSS.
 
 ## Roadmap
 - [x] **Milestone 1:** Go + pure-Go SQLite backend, dark-mode `templ`/Tailwind v4/HTMX UI shell
 - [x] **Milestone 2:** Parallel Stage 1 Discovery (Gemini Search grounding + YouTube Data API v3 outlier crawl) & Stage 2 Hard Metadata Filter
-- [x] **Milestone 3:** Stage 3 Multimodal Slop Audit (Gemini 4 Neon with automatic Free-Tier model fallback) & end-to-end integration
-- [ ] **Milestone 4 (Next):** Watch & Search History tracking + YouTube-style **Reset Watch History**, **Reset Search History**, and **Full Database Purge** UI controls
+- [x] **Milestone 3:** Stage 3 Multimodal Slop Audit (with automatic Free-Tier model fallback, rotating discovery, and deduplication)
+- [x] **Milestone 4:** Watch & Search History tracking + YouTube-style **History & Reset** UI controls (**Reset Watch History**, **Reset Search History**, and **Full Database Purge**) + `make reset-db`

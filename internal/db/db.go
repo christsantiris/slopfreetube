@@ -46,7 +46,26 @@ type Video struct {
 	PublishedAt       string
 	IsMock            bool
 	IsSaved           bool
+	IsWatched         bool
 	CreatedAt         time.Time
+}
+
+// WatchHistoryEntry records a video opened in the inline player.
+type WatchHistoryEntry struct {
+	VideoID     string
+	Title       string
+	ChannelName string
+	WatchedAt   time.Time
+}
+
+// SearchHistoryEntry records a topic mining/search run.
+type SearchHistoryEntry struct {
+	ID           int64
+	TopicName    string
+	MaxSubs      int
+	MinMinutes   int
+	ResultsCount int
+	SearchedAt   time.Time
 }
 
 // HiddenChannel represents a creator the user chose to hide permanently.
@@ -148,6 +167,22 @@ func (s *Store) init(ctx context.Context) error {
 		video_id TEXT PRIMARY KEY,
 		reason TEXT NOT NULL DEFAULT '',
 		rejected_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS watch_history (
+		video_id TEXT PRIMARY KEY,
+		title TEXT NOT NULL DEFAULT '',
+		channel_name TEXT NOT NULL DEFAULT '',
+		watched_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS search_history (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		topic_name TEXT NOT NULL,
+		max_subs INTEGER NOT NULL DEFAULT 0,
+		min_minutes INTEGER NOT NULL DEFAULT 5,
+		results_count INTEGER NOT NULL DEFAULT 0,
+		searched_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_videos_topic_id ON videos(topic_id);
@@ -364,9 +399,11 @@ func (s *Store) ListVideos(ctx context.Context, f VideoFilter) ([]Video, error) 
 			v.authenticity_score, v.authenticity_note, v.red_flags,
 			v.published_at, v.is_mock,
 			CASE WHEN sv.video_id IS NOT NULL THEN 1 ELSE 0 END AS is_saved,
+			CASE WHEN wh.video_id IS NOT NULL THEN 1 ELSE 0 END AS is_watched,
 			v.created_at
 		FROM videos v
 		LEFT JOIN saved_videos sv ON sv.video_id = v.id
+		LEFT JOIN watch_history wh ON wh.video_id = v.id
 		WHERE ` + strings.Join(where, " AND ") + `
 		ORDER BY v.created_at DESC, v.authenticity_score DESC
 	`
@@ -380,18 +417,19 @@ func (s *Store) ListVideos(ctx context.Context, f VideoFilter) ([]Video, error) 
 	var videos []Video
 	for rows.Next() {
 		var v Video
-		var isMock, isSaved int
+		var isMock, isSaved, isWatched int
 		if err := rows.Scan(
 			&v.ID, &v.TopicID, &v.TopicName, &v.Title,
 			&v.ChannelID, &v.ChannelName, &v.SubscriberCount, &v.DurationSeconds,
 			&v.ThumbnailURL, &v.DiscoverySource, &v.DiscoveryBadge,
 			&v.AuthenticityScore, &v.AuthenticityNote, &v.RedFlags,
-			&v.PublishedAt, &isMock, &isSaved, &v.CreatedAt,
+			&v.PublishedAt, &isMock, &isSaved, &isWatched, &v.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan video: %w", err)
 		}
 		v.IsMock = isMock == 1
 		v.IsSaved = isSaved == 1
+		v.IsWatched = isWatched == 1
 		videos = append(videos, v)
 	}
 	return videos, rows.Err()
@@ -400,7 +438,7 @@ func (s *Store) ListVideos(ctx context.Context, f VideoFilter) ([]Video, error) 
 // GetVideo looks up a single video by YouTube ID.
 func (s *Store) GetVideo(ctx context.Context, videoID string) (Video, error) {
 	var v Video
-	var isMock, isSaved int
+	var isMock, isSaved, isWatched int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT
 			v.id, COALESCE(v.topic_id, 0), v.topic_name, v.title,
@@ -409,22 +447,25 @@ func (s *Store) GetVideo(ctx context.Context, videoID string) (Video, error) {
 			v.authenticity_score, v.authenticity_note, v.red_flags,
 			v.published_at, v.is_mock,
 			CASE WHEN sv.video_id IS NOT NULL THEN 1 ELSE 0 END AS is_saved,
+			CASE WHEN wh.video_id IS NOT NULL THEN 1 ELSE 0 END AS is_watched,
 			v.created_at
 		FROM videos v
 		LEFT JOIN saved_videos sv ON sv.video_id = v.id
+		LEFT JOIN watch_history wh ON wh.video_id = v.id
 		WHERE v.id = ?
 	`, videoID).Scan(
 		&v.ID, &v.TopicID, &v.TopicName, &v.Title,
 		&v.ChannelID, &v.ChannelName, &v.SubscriberCount, &v.DurationSeconds,
 		&v.ThumbnailURL, &v.DiscoverySource, &v.DiscoveryBadge,
 		&v.AuthenticityScore, &v.AuthenticityNote, &v.RedFlags,
-		&v.PublishedAt, &isMock, &isSaved, &v.CreatedAt,
+		&v.PublishedAt, &isMock, &isSaved, &isWatched, &v.CreatedAt,
 	)
 	if err != nil {
 		return Video{}, err
 	}
 	v.IsMock = isMock == 1
 	v.IsSaved = isSaved == 1
+	v.IsWatched = isWatched == 1
 	return v, nil
 }
 
@@ -529,4 +570,162 @@ func (s *Store) HiddenChannelIDs(ctx context.Context) (map[string]bool, error) {
 		ids[id] = true
 	}
 	return ids, rows.Err()
+}
+
+// RecordWatch logs that the user opened a video in the inline player.
+func (s *Store) RecordWatch(ctx context.Context, videoID, title, channelName string) error {
+	if strings.TrimSpace(videoID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO watch_history (video_id, title, channel_name, watched_at)
+		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(video_id) DO UPDATE SET
+			title = excluded.title,
+			channel_name = excluded.channel_name,
+			watched_at = CURRENT_TIMESTAMP
+	`, videoID, title, channelName)
+	if err != nil {
+		return fmt.Errorf("record watch %q: %w", videoID, err)
+	}
+	return nil
+}
+
+// ListWatchHistory returns the most recently watched videos (up to limit).
+func (s *Store) ListWatchHistory(ctx context.Context, limit int) ([]WatchHistoryEntry, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT video_id, title, channel_name, watched_at
+		FROM watch_history
+		ORDER BY watched_at DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list watch history: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []WatchHistoryEntry
+	for rows.Next() {
+		var e WatchHistoryEntry
+		if err := rows.Scan(&e.VideoID, &e.Title, &e.ChannelName, &e.WatchedAt); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// ClearWatchHistory wipes all entries from watch_history.
+func (s *Store) ClearWatchHistory(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM watch_history`)
+	if err != nil {
+		return 0, fmt.Errorf("clear watch history: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// RecordSearch logs a topic mining/search run in search_history.
+func (s *Store) RecordSearch(ctx context.Context, topicName string, maxSubs, minMinutes, resultsCount int) error {
+	clean := strings.TrimSpace(topicName)
+	if clean == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO search_history (topic_name, max_subs, min_minutes, results_count)
+		VALUES (?, ?, ?, ?)
+	`, clean, maxSubs, minMinutes, resultsCount)
+	if err != nil {
+		return fmt.Errorf("record search %q: %w", clean, err)
+	}
+	return nil
+}
+
+// ListSearchHistory returns recent topic searches ordered newest first.
+func (s *Store) ListSearchHistory(ctx context.Context, limit int) ([]SearchHistoryEntry, error) {
+	if limit <= 0 {
+		limit = 25
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, topic_name, max_subs, min_minutes, results_count, searched_at
+		FROM search_history
+		ORDER BY searched_at DESC, id DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list search history: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []SearchHistoryEntry
+	for rows.Next() {
+		var e SearchHistoryEntry
+		if err := rows.Scan(&e.ID, &e.TopicName, &e.MaxSubs, &e.MinMinutes, &e.ResultsCount, &e.SearchedAt); err != nil {
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	return entries, rows.Err()
+}
+
+// ClearSearchHistory clears search_history, purges unsaved discovered videos and rejected cache,
+// and resets topic mine_pass counters to 0 while preserving Topics, Saved videos, and Hidden Channels.
+func (s *Store) ClearSearchHistory(ctx context.Context) (searchesCleared int64, videosCleared int64, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("begin clear search tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res1, err := tx.ExecContext(ctx, `DELETE FROM search_history`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("delete search history: %w", err)
+	}
+	searchesCleared, _ = res1.RowsAffected()
+
+	res2, err := tx.ExecContext(ctx, `DELETE FROM videos WHERE id NOT IN (SELECT video_id FROM saved_videos)`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("delete unsaved discovered videos: %w", err)
+	}
+	videosCleared, _ = res2.RowsAffected()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM rejected_videos`); err != nil {
+		return 0, 0, fmt.Errorf("delete rejected videos: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE topics SET mine_pass = 0`); err != nil {
+		return 0, 0, fmt.Errorf("reset topic mine_pass: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit clear search tx: %w", err)
+	}
+	return searchesCleared, videosCleared, nil
+}
+
+// PurgeAllData performs a full database reset across every table.
+func (s *Store) PurgeAllData(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin purge tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	tables := []string{
+		"watch_history",
+		"search_history",
+		"rejected_videos",
+		"saved_videos",
+		"videos",
+		"topics",
+		"hidden_channels",
+	}
+	for _, tbl := range tables {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
+			return fmt.Errorf("purge table %s: %w", tbl, err)
+		}
+	}
+
+	return tx.Commit()
 }

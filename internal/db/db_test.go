@@ -120,3 +120,99 @@ func TestStoreTopicsVideosSaveAndHide(t *testing.T) {
 		t.Fatalf("expected 0 topics after delete, got %d (err=%v)", len(remaining), err)
 	}
 }
+
+func TestWatchAndSearchHistoryResetAndFullPurge(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "history_test.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer store.Close()
+
+	topic, err := store.AddTopic(ctx, "Travel")
+	if err != nil {
+		t.Fatalf("AddTopic failed: %v", err)
+	}
+	_ = store.IncrementTopicMinePass(ctx, topic.ID)
+
+	vSaved := Video{
+		ID: "savedVid111", TopicID: topic.ID, TopicName: topic.Name,
+		Title: "Saved Travel Film", ChannelID: "ch1", ChannelName: "Nomad",
+		SubscriberCount: 9000, DurationSeconds: 600, ThumbnailURL: "https://example.com/1.jpg",
+		AuthenticityScore: 95, AuthenticityNote: "Human vlogger.",
+	}
+	vUnsaved := Video{
+		ID: "unsaved2222", TopicID: topic.ID, TopicName: topic.Name,
+		Title: "Unsaved Travel Film", ChannelID: "ch2", ChannelName: "Wanderer",
+		SubscriberCount: 12000, DurationSeconds: 700, ThumbnailURL: "https://example.com/2.jpg",
+		AuthenticityScore: 90, AuthenticityNote: "Human vlogger.",
+	}
+	_ = store.UpsertVideo(ctx, vSaved)
+	_ = store.UpsertVideo(ctx, vUnsaved)
+	_, _ = store.ToggleSavedVideo(ctx, vSaved.ID)
+	_ = store.RecordRejectedVideo(ctx, "slopVid9999", "slop")
+	_ = store.HideChannel(ctx, "chHidden", "Hidden Creator")
+
+	// Record watch + search history.
+	if err := store.RecordWatch(ctx, vSaved.ID, vSaved.Title, vSaved.ChannelName); err != nil {
+		t.Fatalf("RecordWatch failed: %v", err)
+	}
+	if err := store.RecordSearch(ctx, topic.Name, 50000, 5, 2); err != nil {
+		t.Fatalf("RecordSearch failed: %v", err)
+	}
+
+	// Verify watched flag appears on ListVideos.
+	vids, err := store.ListVideos(ctx, VideoFilter{TopicID: topic.ID})
+	if err != nil || len(vids) != 2 {
+		t.Fatalf("expected 2 videos, got %d (err=%v)", len(vids), err)
+	}
+	foundWatched := false
+	for _, v := range vids {
+		if v.ID == vSaved.ID && v.IsWatched {
+			foundWatched = true
+		}
+	}
+	if !foundWatched {
+		t.Fatalf("expected vSaved to have IsWatched=true")
+	}
+
+	// Reset Watch History -> clears watch_history only.
+	clearedW, err := store.ClearWatchHistory(ctx)
+	if err != nil || clearedW != 1 {
+		t.Fatalf("ClearWatchHistory = (%d, %v), want (1, nil)", clearedW, err)
+	}
+	wh, _ := store.ListWatchHistory(ctx, 10)
+	if len(wh) != 0 {
+		t.Fatalf("expected 0 watch history rows after reset, got %d", len(wh))
+	}
+
+	// Reset Search History -> clears search_history, unsaved videos, rejected_videos, resets mine_pass,
+	// while keeping Saved videos, Topics, and Hidden Channels.
+	clearedS, clearedV, err := store.ClearSearchHistory(ctx)
+	if err != nil || clearedS != 1 || clearedV != 1 {
+		t.Fatalf("ClearSearchHistory = (%d, %d, %v), want (1, 1, nil)", clearedS, clearedV, err)
+	}
+	afterSearchReset, _ := store.ListVideos(ctx, VideoFilter{})
+	if len(afterSearchReset) != 1 || afterSearchReset[0].ID != vSaved.ID {
+		t.Fatalf("expected only saved video to remain, got %+v", afterSearchReset)
+	}
+	reloadedTopic, _ := store.GetTopic(ctx, topic.ID)
+	if reloadedTopic.MinePass != 0 {
+		t.Fatalf("expected mine_pass reset to 0, got %d", reloadedTopic.MinePass)
+	}
+	hiddenIDs, _ := store.HiddenChannelIDs(ctx)
+	if !hiddenIDs["chHidden"] {
+		t.Fatalf("expected hidden channels to survive search history reset")
+	}
+
+	// Full Purge -> wipes every table cleanly.
+	if err := store.PurgeAllData(ctx); err != nil {
+		t.Fatalf("PurgeAllData failed: %v", err)
+	}
+	topics, _ := store.ListTopics(ctx)
+	vidsAfterPurge, _ := store.ListVideos(ctx, VideoFilter{})
+	hiddenAfterPurge, _ := store.ListHiddenChannels(ctx)
+	if len(topics) != 0 || len(vidsAfterPurge) != 0 || len(hiddenAfterPurge) != 0 {
+		t.Fatalf("expected empty DB after PurgeAllData, got topics=%d vids=%d hidden=%d", len(topics), len(vidsAfterPurge), len(hiddenAfterPurge))
+	}
+}

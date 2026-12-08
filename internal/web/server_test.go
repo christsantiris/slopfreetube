@@ -128,3 +128,68 @@ func TestHomeHealthTopicSaveHideAndPlayerModal(t *testing.T) {
 		t.Fatalf("expected prompt to choose a topic, got code=%d", rec.Code)
 	}
 }
+
+func TestHistoryModalAndResetEndpoints(t *testing.T) {
+	srv, store := newTestServer(t)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	topic, _ := store.AddTopic(ctx, "Travel")
+	_ = store.UpsertVideo(ctx, db.Video{
+		ID: "vidWatch111", TopicID: topic.ID, TopicName: topic.Name,
+		Title: "Cycling Across Japan", ChannelID: "chJP", ChannelName: "Pedal North",
+		SubscriberCount: 15000, DurationSeconds: 900, ThumbnailURL: "https://i.ytimg.com/vi/vidWatch111/hqdefault.jpg",
+		AuthenticityScore: 94, AuthenticityNote: "Real bike-mounted footage.",
+	})
+	_ = store.RecordSearch(ctx, "Travel", 50000, 5, 1)
+
+	// Opening the player modal must record watch history and emit the Watched OOB pill.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/player/vidWatch111", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `id="watched-pill-vidWatch111"`) {
+		t.Fatalf("GET /player did not emit Watched OOB pill: code=%d", rec.Code)
+	}
+
+	// History modal displays both Watch History and Search History entries.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/history", nil))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Cycling Across Japan") || !strings.Contains(body, "Travel") {
+		t.Fatalf("GET /history missing expected watch/search entries: code=%d", rec.Code)
+	}
+
+	// Reset Watch History.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/history/watch/reset", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Watch history cleared") {
+		t.Fatalf("POST /history/watch/reset failed: code=%d", rec.Code)
+	}
+	wh, _ := store.ListWatchHistory(ctx, 10)
+	if len(wh) != 0 {
+		t.Fatalf("expected 0 watch history rows, got %d", len(wh))
+	}
+
+	// Reset Search History (clears unsaved mined video and search log, keeps topic).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/history/search/reset", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Search &amp; mining history cleared") && !strings.Contains(rec.Body.String(), "Search & mining history cleared") {
+		t.Fatalf("POST /history/search/reset failed: code=%d", rec.Code)
+	}
+	sh, _ := store.ListSearchHistory(ctx, 10)
+	vids, _ := store.ListVideos(ctx, db.VideoFilter{})
+	topics, _ := store.ListTopics(ctx)
+	if len(sh) != 0 || len(vids) != 0 || len(topics) != 1 {
+		t.Fatalf("unexpected state after search reset: sh=%d vids=%d topics=%d", len(sh), len(vids), len(topics))
+	}
+
+	// Full Database Reset.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/history/reset-all", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Database completely reset") {
+		t.Fatalf("POST /history/reset-all failed: code=%d", rec.Code)
+	}
+	topicsAfter, _ := store.ListTopics(ctx)
+	if len(topicsAfter) != 0 {
+		t.Fatalf("expected 0 topics after full DB reset, got %d", len(topicsAfter))
+	}
+}

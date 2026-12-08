@@ -54,6 +54,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /channels/hide", s.handleHideChannel)
 	s.mux.HandleFunc("GET /channels/hidden", s.handleListHiddenChannels)
 	s.mux.HandleFunc("DELETE /channels/hidden/{channelID}", s.handleUnhideChannel)
+	s.mux.HandleFunc("GET /history", s.handleHistoryModal)
+	s.mux.HandleFunc("POST /history/watch/reset", s.handleResetWatchHistory)
+	s.mux.HandleFunc("POST /history/search/reset", s.handleResetSearchHistory)
+	s.mux.HandleFunc("POST /history/reset-all", s.handleResetAll)
 	s.mux.HandleFunc("GET /player/{id}", s.handlePlayerModal)
 	s.mux.HandleFunc("POST /mine", s.handleMine)
 }
@@ -254,8 +258,113 @@ func (s *Server) handlePlayerModal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Record watch history automatically when opening a video in the inline player.
+	if err := s.store.RecordWatch(r.Context(), video.ID, video.Title, video.ChannelName); err != nil {
+		log.Printf("RecordWatch error: %v", err)
+	}
+
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = ui.PlayerModal(video).Render(r.Context(), w)
+	_ = ui.WatchedPillOOB(video.ID).Render(r.Context(), w)
+}
+
+func (s *Server) handleHistoryModal(w http.ResponseWriter, r *http.Request) {
+	watchHistory, err := s.store.ListWatchHistory(r.Context(), 25)
+	if err != nil {
+		log.Printf("ListWatchHistory error: %v", err)
+		http.Error(w, "failed to load watch history", http.StatusInternalServerError)
+		return
+	}
+	searchHistory, err := s.store.ListSearchHistory(r.Context(), 25)
+	if err != nil {
+		log.Printf("ListSearchHistory error: %v", err)
+		http.Error(w, "failed to load search history", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = ui.HistoryResetModal(ui.HistoryModalData{
+		WatchHistory:  watchHistory,
+		SearchHistory: searchHistory,
+	}).Render(r.Context(), w)
+}
+
+func (s *Server) handleResetWatchHistory(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	filter := s.parseFilter(r)
+
+	cleared, err := s.store.ClearWatchHistory(r.Context())
+	if err != nil {
+		log.Printf("ClearWatchHistory error: %v", err)
+		http.Error(w, "failed to reset watch history", http.StatusInternalServerError)
+		return
+	}
+
+	status := ui.MineStatus{
+		Kind:   "success",
+		Title:  "Watch history cleared",
+		Detail: fmt.Sprintf("Removed %d watched video record(s) and cleared all Watched badges. Your topics, feed, saved videos, and hidden channels were kept intact.", cleared),
+	}
+	data, err := s.buildPageData(r.Context(), filter, "", &status)
+	if err != nil {
+		http.Error(w, "failed to reload workspace", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = ui.WorkspaceShell(data).Render(r.Context(), w)
+}
+
+func (s *Server) handleResetSearchHistory(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	filter := s.parseFilter(r)
+
+	searchesCleared, videosCleared, err := s.store.ClearSearchHistory(r.Context())
+	if err != nil {
+		log.Printf("ClearSearchHistory error: %v", err)
+		http.Error(w, "failed to reset search history", http.StatusInternalServerError)
+		return
+	}
+
+	status := ui.MineStatus{
+		Kind:   "success",
+		Title:  "Search & mining history cleared",
+		Detail: fmt.Sprintf("Cleared %d search record(s), removed %d unsaved mined video(s), and reset all topics to Pass #1. Your Topics, Saved videos, and Hidden Channels were preserved.", searchesCleared, videosCleared),
+	}
+	data, err := s.buildPageData(r.Context(), filter, "", &status)
+	if err != nil {
+		http.Error(w, "failed to reload workspace", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = ui.WorkspaceShell(data).Render(r.Context(), w)
+}
+
+func (s *Server) handleResetAll(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.PurgeAllData(r.Context()); err != nil {
+		log.Printf("PurgeAllData error: %v", err)
+		http.Error(w, "failed to purge database", http.StatusInternalServerError)
+		return
+	}
+
+	filter := ui.FilterState{
+		TopicID:    0,
+		MaxSubs:    s.cfg.DefaultMaxSubs,
+		MinMinutes: s.cfg.DefaultMinMinutes,
+		SavedOnly:  false,
+	}
+	status := ui.MineStatus{
+		Kind:   "info",
+		Title:  "Database completely reset",
+		Detail: "All topics, mined videos, saved bookmarks, hidden channels, watch history, and search history have been purged. You're starting from a clean slate!",
+	}
+	data, err := s.buildPageData(r.Context(), filter, "", &status)
+	if err != nil {
+		http.Error(w, "failed to reload workspace", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = ui.WorkspaceShell(data).Render(r.Context(), w)
+	_ = ui.HiddenCountOOB(0).Render(r.Context(), w)
 }
 
 func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +433,11 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	}
 
 	st := result.Stats
+	// Record this mining run in search_history.
+	if err := s.store.RecordSearch(r.Context(), targetTopic.Name, filter.MaxSubs, filter.MinMinutes, st.SavedCount); err != nil {
+		log.Printf("RecordSearch error: %v", err)
+	}
+
 	auditModel := st.AuditModelUsed
 	if auditModel == "" {
 		auditModel = s.cfg.GeminiAuditModel

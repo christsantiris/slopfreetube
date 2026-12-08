@@ -80,6 +80,20 @@ templ Header(data PageData) {
 						{ strconv.Itoa(data.HiddenCount) }
 					</span>
 				</button>
+				<button
+					type="button"
+					hx-get="/history"
+					hx-target="#modal-root"
+					hx-swap="innerHTML"
+					class="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#181818] px-3 py-1.5 font-medium text-zinc-300 transition hover:border-zinc-700 hover:bg-[#222222] hover:text-white cursor-pointer"
+				>
+					<svg class="h-3.5 w-3.5 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+						<path d="M3 3v5h5"></path>
+						<path d="M12 7v5l3 2"></path>
+					</svg>
+					<span>History & Reset</span>
+				</button>
 			</div>
 		</div>
 	</header>
@@ -366,6 +380,14 @@ templ VideoCard(v db.Video) {
 					{ v.DiscoveryBadge }
 				</span>
 			}
+			<!-- Watched Pill Slot (Bottom-Left, updated live via HTMX OOB when opened) -->
+			<span id={ "watched-pill-" + v.ID } class="absolute bottom-2 left-2">
+				if v.IsWatched {
+					<span class="rounded-md border border-zinc-600/80 bg-black/80 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
+						Watched
+					</span>
+				}
+			</span>
 			<!-- Duration Pill (Bottom-Right) -->
 			<span class="absolute bottom-2 right-2 rounded-md bg-black/85 px-1.5 py-0.5 font-mono text-xs font-semibold text-white">
 				{ FormatDuration(v.DurationSeconds) }
@@ -572,6 +594,147 @@ templ HiddenCountOOB(count int) {
 	<span id="hidden-count-badge" hx-swap-oob="true" class="rounded-full bg-zinc-800 px-1.5 py-0.5 text-[11px] text-zinc-300">
 		{ strconv.Itoa(count) }
 	</span>
+}
+
+// WatchedPillOOB marks a card as Watched immediately when the user opens it in the player modal.
+templ WatchedPillOOB(videoID string) {
+	<span id={ "watched-pill-" + videoID } hx-swap-oob="true" class="absolute bottom-2 left-2">
+		<span class="rounded-md border border-zinc-600/80 bg-black/80 px-1.5 py-0.5 text-[11px] font-medium text-zinc-200">
+			Watched
+		</span>
+	</span>
+}
+
+templ HistoryResetModal(data HistoryModalData) {
+	<div
+		class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+		onclick="if (event.target === this) document.getElementById('modal-root').innerHTML = ''"
+	>
+		<div class="w-full max-w-2xl overflow-hidden rounded-2xl border border-zinc-700/80 bg-[#161616] shadow-2xl">
+			<div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
+				<div>
+					<h2 class="text-base font-semibold text-white">History &amp; Database Reset</h2>
+					<p class="text-xs text-zinc-400">Clear your local watch history, search/mining history, or purge SQLite completely.</p>
+				</div>
+				<button
+					type="button"
+					onclick="document.getElementById('modal-root').innerHTML = ''"
+					class="rounded-lg border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-700 hover:text-white cursor-pointer"
+				>
+					Close (Esc)
+				</button>
+			</div>
+
+			<div class="max-h-[75vh] space-y-5 overflow-y-auto p-5">
+				<!-- Watch History Section -->
+				<section class="rounded-xl border border-zinc-800 bg-[#111111] p-4">
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h3 class="text-sm font-semibold text-white">
+								Watch History
+								<span class="ml-1.5 rounded-full bg-zinc-800 px-2 py-0.5 text-xs font-normal text-zinc-300">
+									{ strconv.Itoa(len(data.WatchHistory)) }
+								</span>
+							</h3>
+							<p class="mt-0.5 text-xs text-zinc-400">
+								Clears all watched video logs and removes "Watched" badges. Keeps your topics, feed, saved videos, and hidden channels.
+							</p>
+						</div>
+						<button
+							type="button"
+							hx-post="/history/watch/reset"
+							hx-include="#filter-form"
+							hx-target="#workspace-shell"
+							hx-swap="innerHTML"
+							hx-confirm="Reset your local watch history?"
+							hx-on::after-request="document.getElementById('modal-root').innerHTML = ''"
+							class="shrink-0 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 cursor-pointer"
+						>
+							Reset Watch History
+						</button>
+					</div>
+					if len(data.WatchHistory) > 0 {
+						<ul class="mt-3 max-h-36 divide-y divide-zinc-800/80 overflow-y-auto border-t border-zinc-800/80 pt-2">
+							for _, item := range data.WatchHistory {
+								<li class="flex items-center justify-between gap-2 py-1.5 text-xs">
+									<span class="truncate text-zinc-200">{ item.Title }</span>
+									<span class="shrink-0 text-zinc-500">{ item.ChannelName }</span>
+								</li>
+							}
+						</ul>
+					} else {
+						<p class="mt-3 border-t border-zinc-800/80 pt-2.5 text-xs text-zinc-500">No videos watched yet.</p>
+					}
+				</section>
+
+				<!-- Search & Mining History Section -->
+				<section class="rounded-xl border border-zinc-800 bg-[#111111] p-4">
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h3 class="text-sm font-semibold text-white">
+								Search &amp; Mining History
+								<span class="ml-1.5 rounded-full bg-zinc-800 px-2 py-0.5 text-xs font-normal text-zinc-300">
+									{ strconv.Itoa(len(data.SearchHistory)) }
+								</span>
+							</h3>
+							<p class="mt-0.5 text-xs text-zinc-400">
+								Clears past topic searches, removes unsaved mined videos &amp; rejected cache, and resets topic passes to Pass #1. Keeps Saved videos, Topics, and Hidden Channels.
+							</p>
+						</div>
+						<button
+							type="button"
+							hx-post="/history/search/reset"
+							hx-include="#filter-form"
+							hx-target="#workspace-shell"
+							hx-swap="innerHTML"
+							hx-confirm="Reset search history and clear unsaved mined videos from the feed?"
+							hx-on::after-request="document.getElementById('modal-root').innerHTML = ''"
+							class="shrink-0 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 cursor-pointer"
+						>
+							Reset Search History
+						</button>
+					</div>
+					if len(data.SearchHistory) > 0 {
+						<ul class="mt-3 max-h-36 divide-y divide-zinc-800/80 overflow-y-auto border-t border-zinc-800/80 pt-2">
+							for _, s := range data.SearchHistory {
+								<li class="flex items-center justify-between gap-2 py-1.5 text-xs">
+									<span class="font-medium text-zinc-200">{ s.TopicName }</span>
+									<span class="shrink-0 text-zinc-500">
+										{ fmt.Sprintf("≤ %s • ≥ %d min • %d verified", FormatSubscribers(s.MaxSubs), s.MinMinutes, s.ResultsCount) }
+									</span>
+								</li>
+							}
+						</ul>
+					} else {
+						<p class="mt-3 border-t border-zinc-800/80 pt-2.5 text-xs text-zinc-500">No topic searches recorded yet.</p>
+					}
+				</section>
+
+				<!-- Full Database Purge -->
+				<section class="rounded-xl border border-red-500/30 bg-red-500/[0.06] p-4">
+					<div class="flex flex-wrap items-center justify-between gap-3">
+						<div>
+							<h3 class="text-sm font-semibold text-red-200">Full Database Reset</h3>
+							<p class="mt-0.5 text-xs text-zinc-400">
+								Permanently purges all SQLite tables (topics, mined videos, saved videos, hidden channels, watch &amp; search history) back to a clean slate.
+							</p>
+						</div>
+						<button
+							type="button"
+							hx-post="/history/reset-all"
+							hx-target="#workspace-shell"
+							hx-swap="innerHTML"
+							hx-confirm="Purge the ENTIRE local database (topics, videos, saved list, hidden channels, watch & search history)? This cannot be undone."
+							hx-on::after-request="document.getElementById('modal-root').innerHTML = ''"
+							class="shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-500 cursor-pointer"
+						>
+							Purge Entire DB
+						</button>
+					</div>
+				</section>
+			</div>
+		</div>
+	</div>
 }
 
 func topicChipClass(active bool) string {
