@@ -63,15 +63,15 @@ https://www.youtube.com/watch?v=dQw4w9WgXcQ | reddit | Recommended in r/woodwork
 			break
 		}
 		lastErr = err
-		if isModelNotFoundErr(err) {
-			log.Printf("Track A: model %q unavailable, trying fallback (%v)", model, err)
+		if isModelFallbackErr(err) {
+			log.Printf("Track A: model %q unavailable on current tier, trying fallback (%s)", model, summarizeGeminiErr(err))
 			continue
 		}
-		return nil, model, fmt.Errorf("gemini search grounding (%s): %w", model, err)
+		return nil, model, fmt.Errorf("gemini search grounding (%s): %s", model, summarizeGeminiErr(err))
 	}
 
 	if resp == nil {
-		return nil, primaryModel, fmt.Errorf("gemini search grounding failed across models %v: %w", modelsToTry, lastErr)
+		return nil, primaryModel, fmt.Errorf("gemini search grounding unavailable across %v: %s", modelsToTry, summarizeGeminiErr(lastErr))
 	}
 
 	var groundingURIs []string
@@ -206,8 +206,8 @@ func buildModelFallbackList(primary string) []string {
 	candidates := []string{
 		strings.TrimSpace(primary),
 		"gemini-4-neon",
-		"gemini-2.5-flash",
 		"gemini-3.5-flash-lite",
+		"gemini-4-hydrogen",
 	}
 	seen := make(map[string]bool)
 	var out []string
@@ -220,12 +220,44 @@ func buildModelFallbackList(primary string) []string {
 	return out
 }
 
-func isModelNotFoundErr(err error) bool {
+// isModelFallbackErr returns true when a model is unavailable, deprecated, timed out (504),
+// or out of free-tier quota (429 / limit: 0), allowing automatic step-down to an available model.
+func isModelFallbackErr(err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "404") ||
 		strings.Contains(msg, "not found") ||
-		strings.Contains(msg, "is not supported")
+		strings.Contains(msg, "is not supported") ||
+		strings.Contains(msg, "limit: 0") ||
+		strings.Contains(msg, "429") ||
+		strings.Contains(msg, "resource_exhausted") ||
+		strings.Contains(msg, "504") ||
+		strings.Contains(msg, "deadline_exceeded") ||
+		strings.Contains(msg, "deprecated")
+}
+
+// summarizeGeminiErr condenses verbose Google API error payloads into a concise human-readable line.
+func summarizeGeminiErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "limit: 0"):
+		return "Free Tier quota is 0 for this model (requires paid tier or a Free-Tier-enabled model)"
+	case strings.Contains(lower, "429") || strings.Contains(lower, "resource_exhausted"):
+		return "Rate limit or daily quota reached (HTTP 429) — try again in a minute or check AI Studio rate limits"
+	case strings.Contains(lower, "403") || strings.Contains(lower, "permission_denied"):
+		return "API key permission denied (HTTP 403)"
+	case strings.Contains(lower, "404") || strings.Contains(lower, "not found"):
+		return "Model not available on this API key (HTTP 404)"
+	default:
+		if len(msg) > 140 {
+			return msg[:140] + "…"
+		}
+		return msg
+	}
 }

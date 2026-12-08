@@ -257,18 +257,34 @@ func (s *Store) UpsertVideo(ctx context.Context, v Video) error {
 	return nil
 }
 
-// CountRealVideos returns the number of non-mock videos saved in SQLite.
+// CountRealVideos returns the number of Stage 3 verified non-mock videos saved in SQLite.
 func (s *Store) CountRealVideos(ctx context.Context) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM videos WHERE is_mock = 0`).Scan(&count)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM videos WHERE is_mock = 0 AND authenticity_score > 0`).Scan(&count)
 	return count, err
 }
 
-// ListVideos returns videos matching the active filter while excluding hidden channels.
+// DeleteVideo removes a video by ID (e.g. if a previously stored video fails Stage 3 slop audit).
+func (s *Store) DeleteVideo(ctx context.Context, videoID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM videos WHERE id = ?`, videoID)
+	return err
+}
+
+// PurgeUnauditedVideos removes legacy Stage 2-only rows that never passed Stage 3 multimodal audit.
+func (s *Store) PurgeUnauditedVideos(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM videos WHERE is_mock = 0 AND authenticity_score <= 0`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ListVideos returns Stage 3 verified videos matching the active filter while excluding hidden channels.
 func (s *Store) ListVideos(ctx context.Context, f VideoFilter) ([]Video, error) {
 	var where []string
 	var args []any
 
+	where = append(where, `v.authenticity_score > 0`)
 	where = append(where, `v.channel_id NOT IN (SELECT channel_id FROM hidden_channels)`)
 
 	if f.TopicID > 0 {

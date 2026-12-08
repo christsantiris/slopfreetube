@@ -125,3 +125,60 @@ func TestFilterAndRank(t *testing.T) {
 		t.Fatalf("unexpected drop stats: %+v", stats)
 	}
 }
+
+func TestParseAuditVerdictAndSlopDecision(t *testing.T) {
+	// Valid authentic human response wrapped in markdown fences.
+	rawHuman := "```json\n{\"is_ai_slop\": false, \"authenticity_score\": 92, \"one_line_reason\": \"Real workbench camera shots and natural human narration.\", \"red_flags\": []}\n```"
+	verdict, err := ParseAuditVerdict(rawHuman)
+	if err != nil {
+		t.Fatalf("ParseAuditVerdict failed: %v", err)
+	}
+	if ShouldDropAsSlop(verdict) {
+		t.Fatalf("expected authentic human video NOT to be dropped: %+v", verdict)
+	}
+	if verdict.AuthenticityScore != 92 || verdict.OneLineReason == "" {
+		t.Fatalf("unexpected human verdict: %+v", verdict)
+	}
+
+	// Flagged AI slop response.
+	rawSlop := `{"is_ai_slop": true, "authenticity_score": 18, "one_line_reason": "Flat ElevenLabs TTS narration over looping AI stock clips.", "red_flags": ["synthetic_tts_voice", "repetitive_ai_broll"]}`
+	slopVerdict, err := ParseAuditVerdict(rawSlop)
+	if err != nil {
+		t.Fatalf("ParseAuditVerdict slop failed: %v", err)
+	}
+	if !ShouldDropAsSlop(slopVerdict) {
+		t.Fatalf("expected AI slop video to be dropped: %+v", slopVerdict)
+	}
+
+	// Borderline score below threshold even if is_ai_slop=false should still be dropped.
+	lowScore := SlopAuditVerdict{IsAISlop: false, AuthenticityScore: 40, OneLineReason: "Mostly stock montage."}
+	if !ShouldDropAsSlop(lowScore) {
+		t.Fatalf("expected score 40 to be dropped")
+	}
+
+	// Schema must require all 4 expected fields.
+	schema := SlopAuditSchema()
+	if len(schema.Required) != 4 {
+		t.Fatalf("expected 4 required schema fields, got %v", schema.Required)
+	}
+
+	// Free-tier limit: 0 and 504 timeout errors must trigger automatic model fallback.
+	zeroQuotaErr := &fakeErr{"Error 429, Message: Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-4-neon"}
+	if !isModelFallbackErr(zeroQuotaErr) {
+		t.Fatalf("expected limit: 0 error to trigger model fallback")
+	}
+	timeoutErr := &fakeErr{"Error 504, Message: Deadline expired before operation could complete., Status: DEADLINE_EXCEEDED"}
+	if !isModelFallbackErr(timeoutErr) {
+		t.Fatalf("expected 504 DEADLINE_EXCEEDED error to trigger model fallback")
+	}
+
+	// Non-slop 1-10 score should be normalized to 0-100 scale.
+	tenOutOfTen, err := ParseAuditVerdict(`{"is_ai_slop": false, "authenticity_score": 9, "one_line_reason": "Authentic workshop footage.", "red_flags": []}`)
+	if err != nil || tenOutOfTen.AuthenticityScore != 90 || ShouldDropAsSlop(tenOutOfTen) {
+		t.Fatalf("expected 9/10 authentic score to normalize to 90 and pass, got %+v (err=%v)", tenOutOfTen, err)
+	}
+}
+
+type fakeErr struct{ msg string }
+
+func (e *fakeErr) Error() string { return e.msg }

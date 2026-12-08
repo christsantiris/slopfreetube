@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,7 +13,7 @@ import (
 	"slopfreetube/internal/db"
 )
 
-func newTestServer(t *testing.T) *Server {
+func newTestServer(t *testing.T) (*Server, *db.Store) {
 	t.Helper()
 	store, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -26,11 +27,11 @@ func newTestServer(t *testing.T) *Server {
 		DefaultMinMinutes: 5,
 		AuditBatchSize:    10,
 	}
-	return NewServer(cfg, store, "../../static")
+	return NewServer(cfg, store, "../../static"), store
 }
 
 func TestHomeHealthTopicSaveHideAndPlayerModal(t *testing.T) {
-	srv := newTestServer(t)
+	srv, store := newTestServer(t)
 	h := srv.Handler()
 
 	// 1. Health endpoint returns 200 OK with connected DB.
@@ -40,7 +41,7 @@ func TestHomeHealthTopicSaveHideAndPlayerModal(t *testing.T) {
 		t.Fatalf("unexpected /health response: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Home page renders dark-mode shell with empty topics and preview videos.
+	// 2. Home page starts cleanly empty (no unrelated mock videos when DB is empty).
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusOK {
@@ -50,44 +51,68 @@ func TestHomeHealthTopicSaveHideAndPlayerModal(t *testing.T) {
 	if !strings.Contains(body, "SlopFreeTube") || !strings.Contains(body, "No topics yet") {
 		t.Fatalf("expected SlopFreeTube header and empty topics prompt")
 	}
-	if !strings.Contains(body, "Building an 8-bit breadboard computer!") {
-		t.Fatalf("expected preview video card in default 50k feed")
+	if strings.Contains(body, "Building an 8-bit breadboard computer!") {
+		t.Fatalf("did not expect hardcoded unrelated mock videos in live feed")
 	}
 
-	// 3. Add a topic via HTMX POST /topics.
-	form := url.Values{"name": {"Analog Synthesizers"}}
+	// 3. Add a topic via HTMX POST /topics and insert a real Stage 3 verified video.
+	form := url.Values{"name": {"Cambodia"}}
 	req := httptest.NewRequest(http.MethodPost, "/topics", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Analog Synthesizers") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Cambodia") {
 		t.Fatalf("POST /topics failed: code=%d", rec.Code)
 	}
 
-	// 4. Toggle Save for Later on a video.
+	topics, _ := store.ListTopics(context.Background())
+	if len(topics) != 1 {
+		t.Fatalf("expected 1 topic, got %d", len(topics))
+	}
+
+	err := store.UpsertVideo(context.Background(), db.Video{
+		ID:                "cambodiaVid1",
+		TopicID:           topics[0].ID,
+		TopicName:         topics[0].Name,
+		Title:             "Walking Siem Reap Street Markets",
+		ChannelID:         "chanCambodia",
+		ChannelName:       "Mekong Footsteps",
+		SubscriberCount:   8400,
+		DurationSeconds:   940,
+		ThumbnailURL:      "https://i.ytimg.com/vi/cambodiaVid1/hqdefault.jpg",
+		DiscoverySource:   "reddit",
+		DiscoveryBadge:    "Praised on Reddit",
+		AuthenticityScore: 95,
+		AuthenticityNote:  "Real handheld street footage with ambient market audio.",
+	})
+	if err != nil {
+		t.Fatalf("UpsertVideo failed: %v", err)
+	}
+
+	// 4. Toggle Save for Later on the verified video.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/videos/HyznrdDSSGM/save", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/videos/cambodiaVid1/save", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Saved") {
 		t.Fatalf("POST /videos/save failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// 5. Open HTMX inline YouTube player modal (verifying rel=0).
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/player/HyznrdDSSGM", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "youtube.com/embed/HyznrdDSSGM?rel=0") {
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/player/cambodiaVid1", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "youtube.com/embed/cambodiaVid1?rel=0") {
 		t.Fatalf("GET /player failed: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 6. Hide a channel and verify it disappears from the feed.
+	// 6. Hide channel and verify the video disappears from the feed.
 	hideForm := url.Values{
-		"channel_id":   {"mock_chan_breadboard"},
-		"channel_name": {"Ben Eater (Preview Sample)"},
+		"channel_id":   {"chanCambodia"},
+		"channel_name": {"Mekong Footsteps"},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/channels/hide", strings.NewReader(hideForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Building an 8-bit breadboard computer!") {
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Walking Siem Reap Street Markets") {
 		t.Fatalf("POST /channels/hide did not remove channel video from feed")
 	}
 

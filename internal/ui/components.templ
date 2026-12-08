@@ -246,7 +246,7 @@ templ WorkspaceShell(data PageData) {
 						<circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
 						<path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
 					</svg>
-					<span>Mining Stage 1 & 2…</span>
+					<span>Auditing (Stages 1–3)…</span>
 				</span>
 			</button>
 		</form>
@@ -292,25 +292,11 @@ templ MineStatusBanner(status MineStatus) {
 
 templ FeedSection(data PageData) {
 	<div class="space-y-4">
-		if data.UsingMockData {
-			<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
-				<div class="flex items-center gap-2">
-					<span class="rounded bg-sky-500/20 px-1.5 py-0.5 font-semibold text-sky-300">PREVIEW FEED</span>
-					<span>
-						Showing temporary sample videos so you can test filters, Save for Later, Hide Channel, and inline YouTube playback right now. Live AI-slop mining is wired up next!
-					</span>
-				</div>
-				<span class="font-medium text-sky-300">
-					{ fmt.Sprintf("%d shown", len(data.Videos)) }
-				</span>
-			</div>
-		} else {
-			<div class="flex items-center justify-between text-xs text-zinc-400">
-				<span>
-					Showing <strong class="text-zinc-200">{ strconv.Itoa(len(data.Videos)) }</strong> human-verified videos for <strong class="text-zinc-200">{ data.ActiveTopicName() }</strong>
-				</span>
-			</div>
-		}
+		<div class="flex items-center justify-between text-xs text-zinc-400">
+			<span>
+				Showing <strong class="text-zinc-200">{ strconv.Itoa(len(data.Videos)) }</strong> human-verified videos for <strong class="text-zinc-200">{ data.ActiveTopicName() }</strong>
+			</span>
+		</div>
 
 		if len(data.Videos) == 0 {
 			<div class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#141414] px-6 py-16 text-center">
@@ -323,12 +309,17 @@ templ FeedSection(data PageData) {
 				if data.Filter.SavedOnly {
 					<h3 class="text-base font-semibold text-white">No saved videos match these filters</h3>
 					<p class="mt-1 max-w-md text-sm text-zinc-400">
-						Click <strong>Save</strong> on any video card to bookmark it here, or raise your Max Subscribers slider.
+						Click <strong>Save for Later</strong> on any video card to bookmark it here, or raise your Max Subscribers slider.
+					</p>
+				} else if len(data.Topics) == 0 {
+					<h3 class="text-base font-semibold text-white">Add your first topic to start mining</h3>
+					<p class="mt-1 max-w-md text-sm text-zinc-400">
+						Type any interest in the top-right box, click <strong>+ Add</strong>, and then click <strong>Mine New Videos</strong> to run the 3-stage Anti-Slop Funnel.
 					</p>
 				} else {
-					<h3 class="text-base font-semibold text-white">No videos match your current filters</h3>
+					<h3 class="text-base font-semibold text-white">No human-verified videos for { data.ActiveTopicName() } yet</h3>
 					<p class="mt-1 max-w-md text-sm text-zinc-400">
-						Try raising the <strong>Max Subscribers</strong> slider, lowering <strong>Min Length</strong>, or switching back to <strong>All Topics</strong>.
+						Click <strong>Mine New Videos</strong> to discover and audit fresh small-creator videos, or raise your <strong>Max Subs</strong> slider.
 					</p>
 				}
 			</div>
@@ -406,9 +397,13 @@ templ VideoCard(v db.Video) {
 				if v.AuthenticityNote != "" {
 					<div class="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] px-2.5 py-2 text-xs leading-relaxed text-emerald-100/90">
 						<div class="mb-0.5 flex items-center justify-between gap-2 text-[11px] font-semibold text-emerald-400">
-							<span>Authenticity Note</span>
 							if v.AuthenticityScore > 0 {
-								<span>{ fmt.Sprintf("%d%% human", v.AuthenticityScore) }</span>
+								<span>Gemini Verified</span>
+								<span class="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+									{ fmt.Sprintf("%d%% human", v.AuthenticityScore) }
+								</span>
+							} else {
+								<span>Stage 2 Verified</span>
 							}
 						</div>
 						<p class="line-clamp-2 text-zinc-300">{ v.AuthenticityNote }</p>
@@ -497,7 +492,13 @@ templ PlayerModal(v db.Video) {
 			<div class="flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800 px-5 py-3.5">
 				<div class="max-w-2xl text-xs text-zinc-300">
 					if v.AuthenticityNote != "" {
-						<span class="font-semibold text-emerald-400">Authenticity Note: </span>
+						<span class="font-semibold text-emerald-400">
+							if v.AuthenticityScore > 0 {
+								{ fmt.Sprintf("Gemini Verified (%d%% human): ", v.AuthenticityScore) }
+							} else {
+								Authenticity Note: 
+							}
+						</span>
 						<span>{ v.AuthenticityNote }</span>
 					}
 				</div>

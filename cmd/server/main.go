@@ -27,6 +27,9 @@ func main() {
 	if err := store.Ping(context.Background()); err != nil {
 		log.Fatalf("SQLite health check failed: %v", err)
 	}
+	if purged, err := store.PurgeUnauditedVideos(context.Background()); err == nil && purged > 0 {
+		log.Printf("Cleaned up %d un-audited legacy Stage 2 videos from SQLite", purged)
+	}
 
 	server := web.NewServer(cfg, store, "static")
 

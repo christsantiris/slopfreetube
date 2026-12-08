@@ -30,7 +30,6 @@ type PageData struct {
 	Videos        []db.Video
 	Filter        FilterState
 	HiddenCount   int
-	UsingMockData bool
 	HasGeminiKey  bool
 	HasYouTubeKey bool
 	TopicError    string

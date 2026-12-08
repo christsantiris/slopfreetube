@@ -250,21 +250,8 @@ func (s *Server) handlePlayerModal(w http.ResponseWriter, r *http.Request) {
 
 	video, err := s.store.GetVideo(r.Context(), videoID)
 	if err != nil {
-		// Fall back to temporary preview mock videos during the UI shell milestone.
-		savedIDs, _ := s.store.SavedVideoIDs(r.Context())
-		found := false
-		for _, mv := range mockPreviewVideos() {
-			if mv.ID == videoID {
-				mv.IsSaved = savedIDs[mv.ID]
-				video = mv
-				found = true
-				break
-			}
-		}
-		if !found {
-			http.Error(w, "video not found", http.StatusNotFound)
-			return
-		}
+		http.Error(w, "video not found", http.StatusNotFound)
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -321,11 +308,11 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := s.miner.RunStage1And2(r.Context(), pipeline.MineRequest{
+	result, err := s.miner.RunFullPipeline(r.Context(), pipeline.MineRequest{
 		Topic:              targetTopic,
 		MaxSubs:            filter.MaxSubs,
 		MinDurationSeconds: filter.MinMinutes * 60,
-		MaxResults:         15,
+		MaxResults:         s.cfg.AuditBatchSize,
 	})
 	if err != nil {
 		renderWithStatus(ui.MineStatus{
@@ -337,25 +324,29 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	}
 
 	st := result.Stats
-	modelNote := ""
-	if st.DiscoveryModelUsed != "" {
-		modelNote = fmt.Sprintf(" (Gemini model: %s)", st.DiscoveryModelUsed)
+	auditModel := st.AuditModelUsed
+	if auditModel == "" {
+		auditModel = s.cfg.GeminiAuditModel
+	}
+	cacheNote := ""
+	if st.AuditCachedCount > 0 {
+		cacheNote = fmt.Sprintf(" (+ %d cached)", st.AuditCachedCount)
 	}
 
 	detail := fmt.Sprintf(
-		"Stage 1 found %d off-platform links (Track A%s) + %d YouTube candidates (Track B) = %d unique. Stage 2 dropped %d over %s, %d Shorts/too short (< %d min), %d content farms, %d hidden channels, and %d unavailable. Saved %d real videos to SQLite!",
-		st.TrackACount, modelNote, st.TrackBCount, st.UniqueCandidates,
+		"Stage 1: %d off-platform + %d YouTube = %d unique. Stage 2: dropped %d over %s, %d Shorts/short (< %d min), %d content farms, %d hidden → %d shortlisted. Stage 3 (%s): audited %d%s → dropped %d AI slop → saved %d human-verified videos!",
+		st.TrackACount, st.TrackBCount, st.UniqueCandidates,
 		st.DroppedOverSubs, ui.FormatSubscribers(filter.MaxSubs),
 		st.DroppedTooShort, filter.MinMinutes,
-		st.DroppedContentFarm, st.DroppedHidden, st.DroppedUnavailable,
-		st.SavedCount,
+		st.DroppedContentFarm, st.DroppedHidden, st.Stage2Survivors,
+		auditModel, st.AuditedCount, cacheNote, st.DroppedAISlop, st.SavedCount,
 	)
 
 	kind := "success"
-	title := fmt.Sprintf("Mined %d videos for %q (Stage 1 & 2 complete)", st.SavedCount, targetTopic.Name)
+	title := fmt.Sprintf("Verified %d human-made videos for %q (Dropped %d AI slop)", st.SavedCount, targetTopic.Name, st.DroppedAISlop)
 	if st.SavedCount == 0 {
 		kind = "info"
-		title = fmt.Sprintf("No new videos survived Stage 2 filters for %q", targetTopic.Name)
+		title = fmt.Sprintf("No new human-verified videos survived for %q", targetTopic.Name)
 		detail += " Try raising Max Subscribers slightly or broadening your topic wording."
 	}
 
@@ -410,47 +401,14 @@ func (s *Server) buildPageData(ctx context.Context, filter ui.FilterState, topic
 		return ui.PageData{}, err
 	}
 
-	realCount, err := s.store.CountRealVideos(ctx)
+	videos, err := s.store.ListVideos(ctx, db.VideoFilter{
+		TopicID:            filter.TopicID,
+		MaxSubs:            filter.MaxSubs,
+		MinDurationSeconds: filter.MinMinutes * 60,
+		SavedOnly:          filter.SavedOnly,
+	})
 	if err != nil {
 		return ui.PageData{}, err
-	}
-
-	var videos []db.Video
-	usingMock := false
-
-	if realCount > 0 {
-		videos, err = s.store.ListVideos(ctx, db.VideoFilter{
-			TopicID:            filter.TopicID,
-			MaxSubs:            filter.MaxSubs,
-			MinDurationSeconds: filter.MinMinutes * 60,
-			SavedOnly:          filter.SavedOnly,
-		})
-		if err != nil {
-			return ui.PageData{}, err
-		}
-	} else {
-		usingMock = true
-		savedIDs, err := s.store.SavedVideoIDs(ctx)
-		if err != nil {
-			return ui.PageData{}, err
-		}
-		minSec := filter.MinMinutes * 60
-		for _, mv := range mockPreviewVideos() {
-			if hiddenIDs[mv.ChannelID] {
-				continue
-			}
-			if mv.SubscriberCount > filter.MaxSubs {
-				continue
-			}
-			if mv.DurationSeconds < minSec {
-				continue
-			}
-			mv.IsSaved = savedIDs[mv.ID]
-			if filter.SavedOnly && !mv.IsSaved {
-				continue
-			}
-			videos = append(videos, mv)
-		}
 	}
 
 	return ui.PageData{
@@ -458,7 +416,6 @@ func (s *Server) buildPageData(ctx context.Context, filter ui.FilterState, topic
 		Videos:        videos,
 		Filter:        filter,
 		HiddenCount:   len(hiddenIDs),
-		UsingMockData: usingMock,
 		HasGeminiKey:  s.cfg.HasGeminiKey(),
 		HasYouTubeKey: s.cfg.HasYouTubeKey(),
 		TopicError:    topicErr,
