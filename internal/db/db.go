@@ -23,6 +23,7 @@ type Store struct {
 type Topic struct {
 	ID        int64
 	Name      string
+	MinePass  int
 	CreatedAt time.Time
 }
 
@@ -108,6 +109,7 @@ func (s *Store) init(ctx context.Context) error {
 	CREATE TABLE IF NOT EXISTS topics (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+		mine_pass INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
@@ -142,18 +144,26 @@ func (s *Store) init(ctx context.Context) error {
 		saved_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
+	CREATE TABLE IF NOT EXISTS rejected_videos (
+		video_id TEXT PRIMARY KEY,
+		reason TEXT NOT NULL DEFAULT '',
+		rejected_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+
 	CREATE INDEX IF NOT EXISTS idx_videos_topic_id ON videos(topic_id);
 	CREATE INDEX IF NOT EXISTS idx_videos_channel_id ON videos(channel_id);
 	`
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("create sqlite schema: %w", err)
 	}
+	// Migrate existing databases that were created before mine_pass was added.
+	_, _ = s.db.ExecContext(ctx, `ALTER TABLE topics ADD COLUMN mine_pass INTEGER NOT NULL DEFAULT 0`)
 	return nil
 }
 
 // ListTopics returns all user-created topics ordered alphabetically.
 func (s *Store) ListTopics(ctx context.Context) ([]Topic, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, created_at FROM topics ORDER BY name COLLATE NOCASE ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, mine_pass, created_at FROM topics ORDER BY name COLLATE NOCASE ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list topics: %w", err)
 	}
@@ -162,7 +172,7 @@ func (s *Store) ListTopics(ctx context.Context) ([]Topic, error) {
 	var topics []Topic
 	for rows.Next() {
 		var t Topic
-		if err := rows.Scan(&t.ID, &t.Name, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.MinePass, &t.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan topic: %w", err)
 		}
 		topics = append(topics, t)
@@ -183,8 +193,8 @@ func (s *Store) AddTopic(ctx context.Context, name string) (Topic, error) {
 	}
 
 	var t Topic
-	err = s.db.QueryRowContext(ctx, `SELECT id, name, created_at FROM topics WHERE name = ? COLLATE NOCASE`, clean).
-		Scan(&t.ID, &t.Name, &t.CreatedAt)
+	err = s.db.QueryRowContext(ctx, `SELECT id, name, mine_pass, created_at FROM topics WHERE name = ? COLLATE NOCASE`, clean).
+		Scan(&t.ID, &t.Name, &t.MinePass, &t.CreatedAt)
 	if err != nil {
 		return Topic{}, fmt.Errorf("load inserted topic: %w", err)
 	}
@@ -203,12 +213,55 @@ func (s *Store) DeleteTopic(ctx context.Context, id int64) error {
 // GetTopic returns a single topic by ID.
 func (s *Store) GetTopic(ctx context.Context, id int64) (Topic, error) {
 	var t Topic
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, created_at FROM topics WHERE id = ?`, id).
-		Scan(&t.ID, &t.Name, &t.CreatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT id, name, mine_pass, created_at FROM topics WHERE id = ?`, id).
+		Scan(&t.ID, &t.Name, &t.MinePass, &t.CreatedAt)
 	if err != nil {
 		return Topic{}, fmt.Errorf("get topic %d: %w", id, err)
 	}
 	return t, nil
+}
+
+// IncrementTopicMinePass advances a topic's rotating discovery pass counter.
+func (s *Store) IncrementTopicMinePass(ctx context.Context, id int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE topics SET mine_pass = mine_pass + 1 WHERE id = ?`, id)
+	return err
+}
+
+// RecordRejectedVideo remembers a video ID rejected by Stage 3 (AI slop or off-topic)
+// so future mining runs skip it automatically without burning Gemini tokens again.
+func (s *Store) RecordRejectedVideo(ctx context.Context, videoID, reason string) error {
+	if strings.TrimSpace(videoID) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO rejected_videos (video_id, reason)
+		VALUES (?, ?)
+		ON CONFLICT(video_id) DO UPDATE SET reason = excluded.reason, rejected_at = CURRENT_TIMESTAMP
+	`, videoID, reason)
+	return err
+}
+
+// KnownVideoIDs returns every video ID already saved in videos OR previously rejected in Stage 3.
+func (s *Store) KnownVideoIDs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id FROM videos WHERE authenticity_score > 0
+		UNION
+		SELECT video_id FROM rejected_videos
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list known video ids: %w", err)
+	}
+	defer rows.Close()
+
+	ids := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	return ids, rows.Err()
 }
 
 // UpsertVideo inserts or updates a discovered video in SQLite.

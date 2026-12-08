@@ -102,6 +102,7 @@ func TestFilterAndRank(t *testing.T) {
 		"chHidden": {ID: "chHidden", SubscriberCount: 8000, VideoCount: 30, PublishedAt: now.AddDate(-2, 0, 0)},
 	}
 	hidden := map[string]bool{"chHidden": true}
+	known := map[string]bool{}
 
 	req := MineRequest{
 		Topic:              db.Topic{ID: 1, Name: "Woodworking"},
@@ -110,7 +111,7 @@ func TestFilterAndRank(t *testing.T) {
 		MaxResults:         10,
 	}
 
-	got, stats := FilterAndRank(merged, videos, channels, hidden, req, now)
+	got, stats := FilterAndRank(merged, videos, channels, hidden, known, req, now)
 	if len(got) != 2 {
 		t.Fatalf("expected 2 survivors, got %d: %+v", len(got), got)
 	}
@@ -124,11 +125,35 @@ func TestFilterAndRank(t *testing.T) {
 	if stats.DroppedOverSubs != 1 || stats.DroppedTooShort != 1 || stats.DroppedContentFarm != 1 || stats.DroppedHidden != 1 {
 		t.Fatalf("unexpected drop stats: %+v", stats)
 	}
+
+	// Second pass with vidGoodA111 already known must skip it and still return vidGoodB222.
+	known["vidGoodA111"] = true
+	got2, stats2 := FilterAndRank(merged, videos, channels, hidden, known, req, now)
+	if len(got2) != 1 || got2[0].ID != "vidGoodB222" || stats2.DroppedAlreadySeen != 1 {
+		t.Fatalf("expected known video to be skipped before slicing, got %+v stats=%+v", got2, stats2)
+	}
+}
+
+func TestRotatingSearchSpecsAreTopicNatural(t *testing.T) {
+	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	pass0 := buildRotatingSearchSpecs("travel", 0, now)
+	pass1 := buildRotatingSearchSpecs("travel", 1, now)
+	pass5 := buildRotatingSearchSpecs("travel", 5, now)
+
+	if len(pass0) != 2 || pass0[0].query != "travel" || pass0[0].order != "relevance" {
+		t.Fatalf("unexpected pass 0 specs: %+v", pass0)
+	}
+	if pass1[0].query == pass0[0].query && pass1[0].order == pass0[0].order {
+		t.Fatalf("expected pass 1 to rotate search strategy from pass 0")
+	}
+	if pass5[0].publishedBefore.IsZero() {
+		t.Fatalf("expected pass 5+ to shift historical window with publishedBefore")
+	}
 }
 
 func TestParseAuditVerdictAndSlopDecision(t *testing.T) {
 	// Valid authentic human response wrapped in markdown fences.
-	rawHuman := "```json\n{\"is_ai_slop\": false, \"authenticity_score\": 92, \"one_line_reason\": \"Real workbench camera shots and natural human narration.\", \"red_flags\": []}\n```"
+	rawHuman := "```json\n{\"is_on_topic\": true, \"is_ai_slop\": false, \"authenticity_score\": 92, \"one_line_reason\": \"Real workbench camera shots and natural human narration.\", \"red_flags\": []}\n```"
 	verdict, err := ParseAuditVerdict(rawHuman)
 	if err != nil {
 		t.Fatalf("ParseAuditVerdict failed: %v", err)
@@ -140,8 +165,15 @@ func TestParseAuditVerdictAndSlopDecision(t *testing.T) {
 		t.Fatalf("unexpected human verdict: %+v", verdict)
 	}
 
+	// Off-topic human video must still be dropped.
+	rawOffTopic := `{"is_on_topic": false, "is_ai_slop": false, "authenticity_score": 95, "one_line_reason": "Handheld gaming console review, unrelated to travel.", "red_flags": ["off_topic"]}`
+	offTopicVerdict, err := ParseAuditVerdict(rawOffTopic)
+	if err != nil || !ShouldDropAsSlop(offTopicVerdict) {
+		t.Fatalf("expected off-topic video to be dropped: %+v (err=%v)", offTopicVerdict, err)
+	}
+
 	// Flagged AI slop response.
-	rawSlop := `{"is_ai_slop": true, "authenticity_score": 18, "one_line_reason": "Flat ElevenLabs TTS narration over looping AI stock clips.", "red_flags": ["synthetic_tts_voice", "repetitive_ai_broll"]}`
+	rawSlop := `{"is_on_topic": true, "is_ai_slop": true, "authenticity_score": 18, "one_line_reason": "Flat ElevenLabs TTS narration over looping AI stock clips.", "red_flags": ["synthetic_tts_voice", "repetitive_ai_broll"]}`
 	slopVerdict, err := ParseAuditVerdict(rawSlop)
 	if err != nil {
 		t.Fatalf("ParseAuditVerdict slop failed: %v", err)
@@ -151,21 +183,25 @@ func TestParseAuditVerdictAndSlopDecision(t *testing.T) {
 	}
 
 	// Borderline score below threshold even if is_ai_slop=false should still be dropped.
-	lowScore := SlopAuditVerdict{IsAISlop: false, AuthenticityScore: 40, OneLineReason: "Mostly stock montage."}
+	lowScore := SlopAuditVerdict{IsOnTopic: true, IsAISlop: false, AuthenticityScore: 40, OneLineReason: "Mostly stock montage."}
 	if !ShouldDropAsSlop(lowScore) {
 		t.Fatalf("expected score 40 to be dropped")
 	}
 
-	// Schema must require all 4 expected fields.
+	// Schema must require all 5 expected fields.
 	schema := SlopAuditSchema()
-	if len(schema.Required) != 4 {
-		t.Fatalf("expected 4 required schema fields, got %v", schema.Required)
+	if len(schema.Required) != 5 {
+		t.Fatalf("expected 5 required schema fields, got %v", schema.Required)
 	}
 
-	// Free-tier limit: 0 and 504 timeout errors must trigger automatic model fallback.
+	// Free-tier limit: 0, 503 overload, and 504 timeout errors must trigger automatic model fallback.
 	zeroQuotaErr := &fakeErr{"Error 429, Message: Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-4-neon"}
 	if !isModelFallbackErr(zeroQuotaErr) {
 		t.Fatalf("expected limit: 0 error to trigger model fallback")
+	}
+	overloadErr := &fakeErr{"Error 503, Message: This model is currently experiencing high demand."}
+	if !isModelFallbackErr(overloadErr) {
+		t.Fatalf("expected 503 overload error to trigger model fallback")
 	}
 	timeoutErr := &fakeErr{"Error 504, Message: Deadline expired before operation could complete., Status: DEADLINE_EXCEEDED"}
 	if !isModelFallbackErr(timeoutErr) {
@@ -173,7 +209,7 @@ func TestParseAuditVerdictAndSlopDecision(t *testing.T) {
 	}
 
 	// Non-slop 1-10 score should be normalized to 0-100 scale.
-	tenOutOfTen, err := ParseAuditVerdict(`{"is_ai_slop": false, "authenticity_score": 9, "one_line_reason": "Authentic workshop footage.", "red_flags": []}`)
+	tenOutOfTen, err := ParseAuditVerdict(`{"is_on_topic": true, "is_ai_slop": false, "authenticity_score": 9, "one_line_reason": "Authentic workshop footage.", "red_flags": []}`)
 	if err != nil || tenOutOfTen.AuthenticityScore != 90 || ShouldDropAsSlop(tenOutOfTen) {
 		t.Fatalf("expected 9/10 authentic score to normalize to 90 and pass, got %+v (err=%v)", tenOutOfTen, err)
 	}

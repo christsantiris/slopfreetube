@@ -42,7 +42,6 @@ func IsLikelyContentFarm(channelPublishedAt time.Time, totalVideos uint64, now t
 	}
 	daysActive := now.Sub(channelPublishedAt).Hours() / 24.0
 	if daysActive < 14 {
-		// Brand-new channel that already dumped 25+ videos in under two weeks.
 		return true
 	}
 	uploadsPerDay := float64(totalVideos) / daysActive
@@ -64,8 +63,8 @@ func IsShortTagged(title string, tags []string) bool {
 	return false
 }
 
-// ComputeOutlierScore scores small-channel videos with unusually strong human engagement
-// (high like-to-view and comment-to-view ratios relative to channel size).
+// ComputeOutlierScore scores indie creator videos with strong human engagement
+// (like-to-view and comment-to-view ratios) while dampening tiny spammy <250-view uploads.
 func ComputeOutlierScore(views, likes, comments uint64, subs int) float64 {
 	if views == 0 {
 		return 0
@@ -74,22 +73,31 @@ func ComputeOutlierScore(views, likes, comments uint64, subs int) float64 {
 	likeRatio := float64(likes) / float64(views)
 	commentRatio := float64(comments) / float64(views)
 
-	// Comments are weighted heavily because substantive discussion is a strong human signal.
-	engagement := likeRatio + (commentRatio * 4.0)
-
-	// Mild dampening when views are tiny (< 100) so a 5-view video with 1 like doesn't dominate.
-	confidence := 1.0
-	if views < 100 {
-		confidence = float64(views) / 100.0
-	} else {
-		// Gentle log boost for real audience traction without favoring giant channels.
-		confidence = 1.0 + math.Min(0.5, math.Log10(float64(views)/100.0)*0.15)
+	// Cap extreme outlier ratios on tiny-view videos so a 20-view video with 5 likes doesn't beat real indie creators.
+	if likeRatio > 0.20 {
+		likeRatio = 0.20
+	}
+	if commentRatio > 0.05 {
+		commentRatio = 0.05
 	}
 
-	// Small-creator bonus: channels under 25K subs get up to 1.4x lift.
+	// Comments are weighted heavily because real audience discussion is a strong human signal.
+	engagement := likeRatio + (commentRatio * 4.0)
+
+	// Require meaningful view traction (>= 250 views) for full confidence.
+	confidence := 1.0
+	if views < 250 {
+		confidence = float64(views) / 250.0 * 0.5
+	} else {
+		confidence = 1.0 + math.Min(0.8, math.Log10(float64(views)/250.0)*0.25)
+	}
+
+	// Mild indie-creator lift for established small channels (500–50K subs), avoiding boost for 0–100 sub throwaway slop accounts.
 	sizeBonus := 1.0
-	if subs > 0 && subs <= 25000 {
-		sizeBonus = 1.4 - (float64(subs)/25000.0)*0.4
+	if subs >= 500 && subs <= 50000 {
+		sizeBonus = 1.25
+	} else if subs < 100 {
+		sizeBonus = 0.65
 	}
 
 	return engagement * confidence * sizeBonus
@@ -118,12 +126,14 @@ func DeduplicateCandidates(trackA, trackB []Candidate) []Candidate {
 	return merged
 }
 
-// FilterAndRank runs Stage 2 hard metadata filtering (zero LLM token cost) and ranks survivors.
+// FilterAndRank runs Stage 2 hard metadata filtering (zero LLM token cost), skips already-seen
+// videos BEFORE truncating to MaxResults, and ranks fresh survivors for Stage 3 auditing.
 func FilterAndRank(
 	candidates []Candidate,
 	videoMeta map[string]VideoMeta,
 	channelMeta map[string]ChannelMeta,
 	hiddenChannelIDs map[string]bool,
+	knownVideoIDs map[string]bool,
 	req MineRequest,
 	now time.Time,
 ) ([]db.Video, MineStats) {
@@ -139,6 +149,11 @@ func FilterAndRank(
 	var survivors []scoredVideo
 
 	for _, cand := range candidates {
+		if knownVideoIDs[cand.VideoID] {
+			stats.DroppedAlreadySeen++
+			continue
+		}
+
 		vm, ok := videoMeta[cand.VideoID]
 		if !ok || !vm.Embeddable {
 			stats.DroppedUnavailable++
@@ -172,12 +187,14 @@ func FilterAndRank(
 		}
 
 		score := ComputeOutlierScore(vm.ViewCount, vm.LikeCount, vm.CommentCount, subs)
-		// Off-platform human recommendations (Track A) receive priority over raw search outliers.
 		if cand.DiscoverySource != "outlier" {
 			score += 1.0
 		}
 
-		note := buildStage2Note(cand, vm)
+		badge := cand.DiscoveryBadge
+		if cand.DiscoverySource == "outlier" && subs > 25000 {
+			badge = "Indie creator"
+		}
 
 		survivors = append(survivors, scoredVideo{
 			score: score,
@@ -192,9 +209,9 @@ func FilterAndRank(
 				DurationSeconds:   vm.DurationSeconds,
 				ThumbnailURL:      vm.ThumbnailURL,
 				DiscoverySource:   cand.DiscoverySource,
-				DiscoveryBadge:    cand.DiscoveryBadge,
-				AuthenticityScore: 0, // Populated in Stage 3 (Gemini 4 Neon multimodal audit)
-				AuthenticityNote:  note,
+				DiscoveryBadge:    badge,
+				AuthenticityScore: 0, // Populated in Stage 3
+				AuthenticityNote:  buildStage2Note(cand, vm),
 				PublishedAt:       vm.PublishedAt,
 				IsMock:            false,
 			},
@@ -207,7 +224,7 @@ func FilterAndRank(
 
 	limit := req.MaxResults
 	if limit <= 0 {
-		limit = 15
+		limit = 10
 	}
 	if len(survivors) > limit {
 		survivors = survivors[:limit]
@@ -222,11 +239,11 @@ func FilterAndRank(
 
 func buildStage2Note(cand Candidate, vm VideoMeta) string {
 	if cand.ContextNote != "" {
-		return fmt.Sprintf("Stage 2 verified (%s) — awaiting Stage 3 Gemini multimodal slop audit.", cand.ContextNote)
+		return fmt.Sprintf("Stage 2 verified (%s).", cand.ContextNote)
 	}
 	if vm.ViewCount > 0 {
 		likePct := (float64(vm.LikeCount) / float64(vm.ViewCount)) * 100.0
-		return fmt.Sprintf("Stage 2 verified (%.1f%% like ratio, %d comments) — awaiting Stage 3 Gemini multimodal slop audit.", likePct, vm.CommentCount)
+		return fmt.Sprintf("Stage 2 verified (%.1f%% like ratio, %d comments).", likePct, vm.CommentCount)
 	}
-	return "Stage 2 metadata verified — awaiting Stage 3 Gemini multimodal slop audit."
+	return "Stage 2 metadata verified."
 }

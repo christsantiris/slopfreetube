@@ -22,8 +22,9 @@ const (
 	auditClipFPS      = 0.25
 )
 
-// SlopAuditVerdict matches the structured JSON returned by Gemini 4 Neon in Stage 3.
+// SlopAuditVerdict matches the structured JSON returned by Gemini in Stage 3.
 type SlopAuditVerdict struct {
+	IsOnTopic         bool     `json:"is_on_topic"`
 	IsAISlop          bool     `json:"is_ai_slop"`
 	AuthenticityScore int      `json:"authenticity_score"`
 	OneLineReason     string   `json:"one_line_reason"`
@@ -32,11 +33,13 @@ type SlopAuditVerdict struct {
 
 // AuditBatchStats summarizes outcomes of a Stage 3 batch run.
 type AuditBatchStats struct {
-	AuditedCount  int
-	DroppedAISlop int
-	AuditFailed   int
-	ModelUsed     string
-	Warnings      []string
+	AuditedCount    int
+	DroppedAISlop   int
+	DroppedOffTopic int
+	AuditFailed     int
+	ModelUsed       string
+	RejectedReasons map[string]string
+	Warnings        []string
 }
 
 // SlopAuditSchema returns the strict OpenAPI schema enforced on Gemini's Stage 3 output.
@@ -46,13 +49,17 @@ func SlopAuditSchema() *genai.Schema {
 	return &genai.Schema{
 		Type: genai.TypeObject,
 		Properties: map[string]*genai.Schema{
+			"is_on_topic": {
+				Type:        genai.TypeBoolean,
+				Description: "True ONLY if the video is genuinely about the requested topic (not an unrelated video matching a stray keyword).",
+			},
 			"is_ai_slop": {
 				Type:        genai.TypeBoolean,
-				Description: "True if this video appears to be AI-generated slop (synthetic TTS voice, repetitive AI B-roll, AI avatar, or generic LLM-scripted content farm).",
+				Description: "True if this video is AI slop, a faceless stock/drone footage montage with polished narrator/TTS, an AI-art slideshow, or an AI content mill.",
 			},
 			"authenticity_score": {
 				Type:        genai.TypeInteger,
-				Description: "Human authenticity confidence score from 0 (obvious AI slop) to 100 (unmistakably real human creator).",
+				Description: "Human authenticity confidence score from 0 (obvious AI slop / faceless stock mill) to 100 (unmistakably real human creator).",
 				Minimum:     &minScore,
 				Maximum:     &maxScore,
 			},
@@ -62,25 +69,24 @@ func SlopAuditSchema() *genai.Schema {
 			},
 			"red_flags": {
 				Type:        genai.TypeArray,
-				Description: "List of detected AI-slop red flags (empty array if authentic human video).",
+				Description: "List of detected AI-slop or off-topic red flags (empty array if clean human video).",
 				Items: &genai.Schema{
 					Type: genai.TypeString,
 				},
 			},
 		},
-		Required: []string{"is_ai_slop", "authenticity_score", "one_line_reason", "red_flags"},
+		Required: []string{"is_on_topic", "is_ai_slop", "authenticity_score", "one_line_reason", "red_flags"},
 	}
 }
 
-// ShouldDropAsSlop decides whether a Stage 3 verdict fails the anti-slop bar.
+// ShouldDropAsSlop decides whether a Stage 3 verdict fails the anti-slop or relevance bar.
 func ShouldDropAsSlop(v SlopAuditVerdict) bool {
-	return v.IsAISlop || v.AuthenticityScore < minAuthenticityScore
+	return !v.IsOnTopic || v.IsAISlop || v.AuthenticityScore < minAuthenticityScore
 }
 
 // ParseAuditVerdict unmarshals and normalizes Gemini's structured JSON response.
 func ParseAuditVerdict(raw string) (SlopAuditVerdict, error) {
 	cleaned := strings.TrimSpace(raw)
-	// Defensive strip if a model ever wraps JSON in markdown code fences.
 	cleaned = strings.TrimPrefix(cleaned, "```json")
 	cleaned = strings.TrimPrefix(cleaned, "```")
 	cleaned = strings.TrimSuffix(cleaned, "```")
@@ -103,8 +109,10 @@ func ParseAuditVerdict(raw string) (SlopAuditVerdict, error) {
 	}
 	v.OneLineReason = strings.TrimSpace(v.OneLineReason)
 	if v.OneLineReason == "" {
-		if v.IsAISlop {
-			v.OneLineReason = "Flagged as likely AI-generated content."
+		if !v.IsOnTopic {
+			v.OneLineReason = "Off-topic for the requested interest."
+		} else if v.IsAISlop {
+			v.OneLineReason = "Flagged as likely AI-generated or faceless slop."
 		} else {
 			v.OneLineReason = "Verified as authentic human-created content."
 		}
@@ -113,18 +121,21 @@ func ParseAuditVerdict(raw string) (SlopAuditVerdict, error) {
 }
 
 // AuditShortlist runs Stage 3 multimodal video/audio audits concurrently using a bounded worker pool.
-// Flagged AI slop is dropped; verified human-made videos are returned with authenticity notes attached.
+// Flagged AI slop and off-topic videos are dropped and recorded in stats.RejectedReasons.
 func AuditShortlist(
 	ctx context.Context,
-	apiKey, primaryModel string,
+	apiKey, primaryModel, topicName string,
 	shortlist []db.Video,
 	maxWorkers int,
 ) ([]db.Video, AuditBatchStats, error) {
+	stats := AuditBatchStats{
+		RejectedReasons: make(map[string]string),
+	}
 	if len(shortlist) == 0 {
-		return nil, AuditBatchStats{}, nil
+		return nil, stats, nil
 	}
 	if strings.TrimSpace(apiKey) == "" {
-		return nil, AuditBatchStats{}, fmt.Errorf("GEMINI_API_KEY is not configured")
+		return nil, stats, fmt.Errorf("GEMINI_API_KEY is not configured")
 	}
 
 	client, err := genai.NewClient(ctx, &genai.ClientConfig{
@@ -132,11 +143,11 @@ func AuditShortlist(
 		Backend: genai.BackendGeminiAPI,
 	})
 	if err != nil {
-		return nil, AuditBatchStats{}, fmt.Errorf("create genai audit client: %w", err)
+		return nil, stats, fmt.Errorf("create genai audit client: %w", err)
 	}
 
 	if maxWorkers <= 0 {
-		maxWorkers = 3
+		maxWorkers = 4
 	}
 	if maxWorkers > len(shortlist) {
 		maxWorkers = len(shortlist)
@@ -169,8 +180,8 @@ func AuditShortlist(
 				startModel := activeModel
 				modelMu.RUnlock()
 
-				videoCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-				verdict, usedModel, auditErr := auditSingleVideo(videoCtx, client, startModel, v)
+				videoCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				verdict, usedModel, auditErr := auditSingleVideo(videoCtx, client, startModel, topicName, v)
 				cancel()
 
 				if auditErr != nil {
@@ -185,8 +196,12 @@ func AuditShortlist(
 				}
 
 				if ShouldDropAsSlop(verdict) {
-					log.Printf("Stage 3 DROPPED AI slop [%s] %q (score=%d, flags=%v): %s",
-						v.ID, v.Title, verdict.AuthenticityScore, verdict.RedFlags, verdict.OneLineReason)
+					kind := "AI slop"
+					if !verdict.IsOnTopic {
+						kind = "off-topic"
+					}
+					log.Printf("Stage 3 DROPPED (%s) [%s] %q (score=%d, flags=%v): %s",
+						kind, v.ID, v.Title, verdict.AuthenticityScore, verdict.RedFlags, verdict.OneLineReason)
 					results <- indexedResult{index: idx, video: v, passed: false, verdict: verdict, model: usedModel}
 					continue
 				}
@@ -214,7 +229,6 @@ func AuditShortlist(
 	}()
 
 	ordered := make([]*db.Video, len(shortlist))
-	var stats AuditBatchStats
 	var warnMu sync.Mutex
 
 	for res := range results {
@@ -223,7 +237,7 @@ func AuditShortlist(
 			log.Printf("Stage 3 audit failed for [%s] %q: %v", res.video.ID, res.video.Title, res.err)
 			warnMu.Lock()
 			if len(stats.Warnings) < 3 {
-				stats.Warnings = append(stats.Warnings, fmt.Sprintf("Skipped %q during Stage 3 audit (%v)", truncateTitle(res.video.Title, 42), summarizeAuditErr(res.err)))
+				stats.Warnings = append(stats.Warnings, fmt.Sprintf("Skipped %q during Stage 3 (%s)", truncateTitle(res.video.Title, 42), summarizeAuditErr(res.err)))
 			}
 			warnMu.Unlock()
 			continue
@@ -235,7 +249,13 @@ func AuditShortlist(
 		}
 
 		if !res.passed {
-			stats.DroppedAISlop++
+			if !res.verdict.IsOnTopic {
+				stats.DroppedOffTopic++
+				stats.RejectedReasons[res.video.ID] = "off-topic: " + res.verdict.OneLineReason
+			} else {
+				stats.DroppedAISlop++
+				stats.RejectedReasons[res.video.ID] = "slop: " + res.verdict.OneLineReason
+			}
 			continue
 		}
 
@@ -253,7 +273,7 @@ func AuditShortlist(
 	return verified, stats, nil
 }
 
-func auditSingleVideo(ctx context.Context, client *genai.Client, primaryModel string, v db.Video) (SlopAuditVerdict, string, error) {
+func auditSingleVideo(ctx context.Context, client *genai.Client, primaryModel, topicName string, v db.Video) (SlopAuditVerdict, string, error) {
 	youtubeURL := fmt.Sprintf("https://www.youtube.com/watch?v=%s", v.ID)
 
 	clipEnd := auditClipDuration
@@ -262,29 +282,28 @@ func auditSingleVideo(ctx context.Context, client *genai.Client, primaryModel st
 	}
 	fps := auditClipFPS
 
-	prompt := fmt.Sprintf(`You are a strict anti-AI-slop auditor inspecting a YouTube video (both its visual frames AND its spoken audio).
+	prompt := fmt.Sprintf(`You are a strict anti-AI-slop and faceless-content-mill auditor inspecting a YouTube video (both visual frames AND spoken audio).
 
+Requested Topic: %q
 Video Title: %q
 Channel: %q (%d subscribers)
 
-Inspect the video and audio carefully for ANY signs of AI-generated slop — be skeptical and strict:
-- Faceless AI-illustrated slideshows (AI-generated cartoon/stick-figure/comic/watercolor panels with slow Ken Burns pan/zoom, typical of "The Entire History Of..." or "Why X Happened..." slop channels)
-- Synthetic TTS voiceover (ElevenLabs-style overly smooth/flat cadence, unnatural rhythm, breathlessness, or robotic inflection)
-- Repetitive AI-generated images/B-roll, morphing visual artifacts, or endless generic stock-footage montages
-- Uncanny AI avatars or lip-synced virtual presenters
-- Generic LLM-scripted dramatic prose ("Imagine stepping back...", "The air is thick, damp...", "In today's fast-paced world...", listicle filler with no original fieldwork, real footage, or human craft)
+Check BOTH topic relevance AND human authenticity strictly:
+1. is_on_topic: true ONLY if this video is genuinely about %q. Mark false if it is an unrelated product review, software tutorial, romance reading, or reaction video that merely matched a stray keyword.
+2. is_ai_slop: mark TRUE if this video is ANY of the following:
+   - Faceless stock-footage / drone-footage montage ("Living in X...", "Country X: One of the...", endless generic aerial/city B-roll with NO human creator on camera or filming firsthand) paired with a polished narrator or AI voiceover — especially on small channels (<5,000 subs)
+   - Faceless AI-illustrated cartoon, stick-figure, comic, or watercolor slideshows with Ken Burns panning
+   - Synthetic TTS voiceover (ElevenLabs-style overly smooth/flat cadence, unnatural pauses, robotic breathlessness)
+   - Uncanny AI avatars or lip-synced virtual presenters
+   - Generic LLM-scripted dramatic narration ("Imagine stepping back...", "This is where...", "In today's fast-paced world...")
+3. Authentic human creator (is_ai_slop: false): a real human filming firsthand on location, appearing on camera, speaking naturally in their own imperfect human voice with real ambient/room audio, or demonstrating genuine hands-on craft.
 
-Contrast this with authentic human creators:
-- Real human presenter on camera, real physical workshop/field footage, live screen recordings/coding/demonstrations, or genuine hand-drawn/bespoke human craftsmanship
-- Real human voice with natural imperfections, room acoustics, genuine pauses, and authentic personal perspective
-
-When in doubt about a faceless AI-art slideshow with smooth narration, mark is_ai_slop: true.
-
-Return ONLY valid JSON matching the schema with:
-- is_ai_slop: true if this is AI slop, an AI-art slideshow explainer, or a faceless AI-automated channel; false ONLY if clearly human-made
-- authenticity_score: integer on a 0 to 100 scale (e.g., 92 for clearly human, 15 for AI slop — NEVER use a 1-10 scale; use < 65 for borderline or suspicious faceless explainers)
-- one_line_reason: one sharp, concrete sentence referencing what you actually saw/heard in the video (max 150 chars)
-- red_flags: array of short tags if any issues exist (e.g. "ai_cartoon_slideshow", "synthetic_tts_voice", "llm_scripted_prose", "repetitive_ai_broll"); empty array [] for clean human videos`, v.Title, v.ChannelName, v.SubscriberCount)
+Return ONLY valid JSON matching the schema:
+- is_on_topic: boolean
+- is_ai_slop: boolean
+- authenticity_score: integer on a 0 to 100 scale (e.g., 92 for unmistakable real human creator, 15 for faceless stock/AI slop — NEVER use a 1-10 scale; use < 65 for borderline or suspicious faceless explainers)
+- one_line_reason: one sharp, concrete sentence referencing what you actually saw/heard (max 150 chars)
+- red_flags: array of short tags if any issues exist; empty array [] for clean human videos`, topicName, v.Title, v.ChannelName, v.SubscriberCount, topicName)
 
 	contents := []*genai.Content{
 		{
@@ -317,21 +336,40 @@ Return ONLY valid JSON matching the schema with:
 
 	modelsToTry := buildModelFallbackList(primaryModel)
 	var lastErr error
-	for _, model := range modelsToTry {
-		resp, err := client.Models.GenerateContent(ctx, model, contents, genConfig)
-		if err != nil {
-			lastErr = err
-			if isModelFallbackErr(err) {
-				log.Printf("Stage 3: model %q unavailable on current tier, trying fallback (%s)", model, summarizeGeminiErr(err))
-				continue
+
+	// Up to 2 passes so a transient 503 high-demand spike retries once cleanly after 1.5s.
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return SlopAuditVerdict{}, primaryModel, ctx.Err()
+			case <-time.After(1500 * time.Millisecond):
 			}
-			return SlopAuditVerdict{}, model, err
 		}
-		verdict, parseErr := ParseAuditVerdict(resp.Text())
-		if parseErr != nil {
-			return SlopAuditVerdict{}, model, parseErr
+
+		sawTransient503 := false
+		for _, model := range modelsToTry {
+			resp, err := client.Models.GenerateContent(ctx, model, contents, genConfig)
+			if err != nil {
+				lastErr = err
+				if strings.Contains(strings.ToLower(err.Error()), "503") || strings.Contains(strings.ToLower(err.Error()), "high demand") {
+					sawTransient503 = true
+				}
+				if isModelFallbackErr(err) {
+					log.Printf("Stage 3: model %q unavailable, trying fallback (%s)", model, summarizeGeminiErr(err))
+					continue
+				}
+				return SlopAuditVerdict{}, model, err
+			}
+			verdict, parseErr := ParseAuditVerdict(resp.Text())
+			if parseErr != nil {
+				return SlopAuditVerdict{}, model, parseErr
+			}
+			return verdict, model, nil
 		}
-		return verdict, model, nil
+		if !sawTransient503 {
+			break
+		}
 	}
 
 	return SlopAuditVerdict{}, primaryModel, fmt.Errorf("all audit models failed %v: %s", modelsToTry, summarizeGeminiErr(lastErr))

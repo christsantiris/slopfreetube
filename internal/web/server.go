@@ -328,26 +328,24 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	if auditModel == "" {
 		auditModel = s.cfg.GeminiAuditModel
 	}
-	cacheNote := ""
-	if st.AuditCachedCount > 0 {
-		cacheNote = fmt.Sprintf(" (+ %d cached)", st.AuditCachedCount)
-	}
 
 	detail := fmt.Sprintf(
-		"Stage 1: %d off-platform + %d YouTube = %d unique. Stage 2: dropped %d over %s, %d Shorts/short (< %d min), %d content farms, %d hidden → %d shortlisted. Stage 3 (%s): audited %d%s → dropped %d AI slop → saved %d human-verified videos!",
+		"Pass #%d • Stage 1: %d off-platform + %d YouTube = %d unique. Stage 2: skipped %d already seen, dropped %d over %s, %d Shorts/short (< %d min), %d content farms, %d hidden → %d new shortlisted. Stage 3 (%s): audited %d → dropped %d AI/stock slop, %d off-topic → added %d new human-verified videos!",
+		st.MinePass+1,
 		st.TrackACount, st.TrackBCount, st.UniqueCandidates,
+		st.DroppedAlreadySeen,
 		st.DroppedOverSubs, ui.FormatSubscribers(filter.MaxSubs),
 		st.DroppedTooShort, filter.MinMinutes,
 		st.DroppedContentFarm, st.DroppedHidden, st.Stage2Survivors,
-		auditModel, st.AuditedCount, cacheNote, st.DroppedAISlop, st.SavedCount,
+		auditModel, st.AuditedCount, st.DroppedAISlop, st.DroppedOffTopic, st.SavedCount,
 	)
 
 	kind := "success"
-	title := fmt.Sprintf("Verified %d human-made videos for %q (Dropped %d AI slop)", st.SavedCount, targetTopic.Name, st.DroppedAISlop)
+	title := fmt.Sprintf("Added %d new verified videos for %q (Dropped %d slop, %d off-topic)", st.SavedCount, targetTopic.Name, st.DroppedAISlop, st.DroppedOffTopic)
 	if st.SavedCount == 0 {
 		kind = "info"
-		title = fmt.Sprintf("No new human-verified videos survived for %q", targetTopic.Name)
-		detail += " Try raising Max Subscribers slightly or broadening your topic wording."
+		title = fmt.Sprintf("No new human-verified videos added on Pass #%d for %q", st.MinePass+1, targetTopic.Name)
+		detail += " Click Mine New Videos again to explore the next search window, or adjust your Max Subs slider."
 	}
 
 	// Ensure SavedOnly is turned off so newly mined videos are visible right away.

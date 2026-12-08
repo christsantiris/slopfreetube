@@ -20,9 +20,11 @@ type MineRequest struct {
 
 // MineStats tracks exact Stage 1, Stage 2, and Stage 3 funnel counts for transparency in the UI.
 type MineStats struct {
+	MinePass           int
 	TrackACount        int
 	TrackBCount        int
 	UniqueCandidates   int
+	DroppedAlreadySeen int
 	DroppedOverSubs    int
 	DroppedTooShort    int
 	DroppedContentFarm int
@@ -30,8 +32,8 @@ type MineStats struct {
 	DroppedUnavailable int
 	Stage2Survivors    int
 	AuditedCount       int
-	AuditCachedCount   int
 	DroppedAISlop      int
+	DroppedOffTopic    int
 	AuditFailed        int
 	SavedCount         int
 	DiscoveryModelUsed string

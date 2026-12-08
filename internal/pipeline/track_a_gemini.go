@@ -221,7 +221,7 @@ func buildModelFallbackList(primary string) []string {
 }
 
 // isModelFallbackErr returns true when a model is unavailable, deprecated, timed out (504),
-// or out of free-tier quota (429 / limit: 0), allowing automatic step-down to an available model.
+// transiently overloaded (503), or out of free-tier quota (429 / limit: 0).
 func isModelFallbackErr(err error) bool {
 	if err == nil {
 		return false
@@ -233,6 +233,9 @@ func isModelFallbackErr(err error) bool {
 		strings.Contains(msg, "limit: 0") ||
 		strings.Contains(msg, "429") ||
 		strings.Contains(msg, "resource_exhausted") ||
+		strings.Contains(msg, "503") ||
+		strings.Contains(msg, "unavailable") ||
+		strings.Contains(msg, "high demand") ||
 		strings.Contains(msg, "504") ||
 		strings.Contains(msg, "deadline_exceeded") ||
 		strings.Contains(msg, "deprecated")

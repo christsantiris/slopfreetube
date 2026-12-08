@@ -37,6 +37,16 @@ type ChannelMeta struct {
 	PublishedAt           time.Time
 }
 
+// searchSpec describes a single clean YouTube search call (no broken OR precedence).
+type searchSpec struct {
+	query           string
+	order           string // "relevance", "date", "viewCount"
+	duration        string // "medium" (4-20m) or "long" (>20m)
+	maxResults      int64
+	publishedAfter  time.Time
+	publishedBefore time.Time
+}
+
 // NewYouTubeService creates an authenticated YouTube Data API v3 client using an API key.
 func NewYouTubeService(ctx context.Context, apiKey string) (*youtube.Service, error) {
 	if strings.TrimSpace(apiKey) == "" {
@@ -45,32 +55,132 @@ func NewYouTubeService(ctx context.Context, apiKey string) (*youtube.Service, er
 	return youtube.NewService(ctx, option.WithAPIKey(apiKey))
 }
 
-// DiscoverYouTubeOutliers runs Stage 1 Track B:
-// Executes two long-tail YouTube searches sorted by upload date (medium + long durations
-// to bypass Shorts) to surface fresh small-channel candidates for Stage 2 outlier scoring.
-func DiscoverYouTubeOutliers(ctx context.Context, svc *youtube.Service, topic string) ([]Candidate, error) {
-	type searchSpec struct {
-		query          string
-		duration       string
-		maxResults     int64
-		publishedAfter time.Time
-	}
+// buildRotatingSearchSpecs returns two clean, topic-natural YouTube searches for the given
+// rotating minePass so every click of "Mine New Videos" explores fresh creators and time windows.
+func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searchSpec {
+	t := strings.TrimSpace(topic)
 
-	now := time.Now().UTC()
-	specs := []searchSpec{
-		{
-			query:          fmt.Sprintf("%s deep dive OR build OR tutorial OR walkthrough", topic),
-			duration:       "medium", // 4 to 20 minutes (skips Shorts)
-			maxResults:     20,
-			publishedAfter: now.AddDate(0, -4, 0),
-		},
-		{
-			query:          fmt.Sprintf("%s workshop OR essay OR breakdown OR documentary", topic),
-			duration:       "long", // > 20 minutes (skips Shorts)
-			maxResults:     15,
-			publishedAfter: now.AddDate(0, -6, 0),
-		},
+	switch minePass {
+	case 0:
+		// Pass 0: Best recent relevant medium & long-form videos directly on topic.
+		return []searchSpec{
+			{
+				query:          t,
+				order:          "relevance",
+				duration:       "medium",
+				maxResults:     35,
+				publishedAfter: now.AddDate(-1, 0, 0),
+			},
+			{
+				query:          t,
+				order:          "relevance",
+				duration:       "long",
+				maxResults:     25,
+				publishedAfter: now.AddDate(-2, 0, 0),
+			},
+		}
+	case 1:
+		// Pass 1: First-person human vlogs & full documentaries on topic.
+		return []searchSpec{
+			{
+				query:          t + " vlog",
+				order:          "relevance",
+				duration:       "medium",
+				maxResults:     35,
+				publishedAfter: now.AddDate(-1, 0, 0),
+			},
+			{
+				query:          t + " documentary",
+				order:          "relevance",
+				duration:       "long",
+				maxResults:     25,
+				publishedAfter: now.AddDate(-3, 0, 0),
+			},
+		}
+	case 2:
+		// Pass 2: Fresh recent uploads sorted by upload date.
+		return []searchSpec{
+			{
+				query:          t,
+				order:          "date",
+				duration:       "medium",
+				maxResults:     35,
+				publishedAfter: now.AddDate(0, -3, 0),
+			},
+			{
+				query:          t,
+				order:          "date",
+				duration:       "long",
+				maxResults:     25,
+				publishedAfter: now.AddDate(0, -6, 0),
+			},
+		}
+	case 3:
+		// Pass 3: Guides, stories, and behind-the-scenes experiences.
+		return []searchSpec{
+			{
+				query:          t + " guide",
+				order:          "relevance",
+				duration:       "medium",
+				maxResults:     35,
+				publishedAfter: now.AddDate(-2, 0, 0),
+			},
+			{
+				query:          t + " experience",
+				order:          "relevance",
+				duration:       "long",
+				maxResults:     25,
+				publishedAfter: now.AddDate(-3, 0, 0),
+			},
+		}
+	case 4:
+		// Pass 4: Strong view-count classics from the last 18–36 months.
+		return []searchSpec{
+			{
+				query:          t,
+				order:          "viewCount",
+				duration:       "medium",
+				maxResults:     35,
+				publishedAfter: now.AddDate(-1, -6, 0),
+			},
+			{
+				query:          t,
+				order:          "viewCount",
+				duration:       "long",
+				maxResults:     25,
+				publishedAfter: now.AddDate(-3, 0, 0),
+			},
+		}
+	default:
+		// Pass 5+: Step backwards in 6-month historical windows so repeated mining never runs dry.
+		shiftMonths := (minePass - 4) * 6
+		windowEnd := now.AddDate(0, -shiftMonths, 0)
+		windowStart := windowEnd.AddDate(0, -12, 0)
+		return []searchSpec{
+			{
+				query:           t,
+				order:           "relevance",
+				duration:        "medium",
+				maxResults:      35,
+				publishedAfter:  windowStart,
+				publishedBefore: windowEnd,
+			},
+			{
+				query:           t,
+				order:           "relevance",
+				duration:        "long",
+				maxResults:      25,
+				publishedAfter:  windowStart.AddDate(-1, 0, 0),
+				publishedBefore: windowEnd,
+			},
+		}
 	}
+}
+
+// DiscoverYouTubeOutliers runs Stage 1 Track B using rotating, topic-natural YouTube searches
+// (medium + long durations to bypass Shorts upfront).
+func DiscoverYouTubeOutliers(ctx context.Context, svc *youtube.Service, topic string, minePass int) ([]Candidate, error) {
+	specs := buildRotatingSearchSpecs(topic, minePass, time.Now().UTC())
 
 	var (
 		mu         sync.Mutex
@@ -88,12 +198,19 @@ func DiscoverYouTubeOutliers(ctx context.Context, svc *youtube.Service, topic st
 			call := svc.Search.List([]string{"id"}).
 				Q(sp.query).
 				Type("video").
-				Order("date").
+				Order(sp.order).
 				VideoDuration(sp.duration).
 				VideoEmbeddable("true").
-				PublishedAfter(sp.publishedAfter.Format(time.RFC3339)).
+				RelevanceLanguage("en").
 				MaxResults(sp.maxResults).
 				Context(ctx)
+
+			if !sp.publishedAfter.IsZero() {
+				call = call.PublishedAfter(sp.publishedAfter.Format(time.RFC3339))
+			}
+			if !sp.publishedBefore.IsZero() {
+				call = call.PublishedBefore(sp.publishedBefore.Format(time.RFC3339))
+			}
 
 			resp, err := call.Do()
 			if err != nil {
