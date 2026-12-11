@@ -55,13 +55,31 @@ func NewYouTubeService(ctx context.Context, apiKey string) (*youtube.Service, er
 	return youtube.NewService(ctx, option.WithAPIKey(apiKey))
 }
 
-// buildRotatingSearchSpecs returns two clean YouTube searches kept strictly on the user's
-// exact topic (rotating across sort orders, exact-phrase matching, and time windows so
-// multi-word topics like "buying a business" never get hijacked by extra suffix words).
+// buildRotatingSearchSpecs mixes relevant archive results with recent uploads so
+// popular channels cannot occupy the entire discovery pool. Queries stay on topic.
 func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searchSpec {
+	specs := buildPrimarySearchSpecs(topic, minePass, now)
+	otherOrder := "date"
+	if specs[0].order == "date" {
+		otherOrder = "relevance"
+	}
+	for _, duration := range []string{"medium", "long"} {
+		specs = append(specs, searchSpec{
+			query: strings.TrimSpace(topic), order: otherOrder, duration: duration,
+			maxResults: 50, publishedAfter: now.AddDate(-1, 0, 0),
+		})
+	}
+	for i := range specs {
+		specs[i].maxResults = 50
+	}
+	return specs
+}
+
+func buildPrimarySearchSpecs(topic string, minePass int, now time.Time) []searchSpec {
 	t := strings.TrimSpace(topic)
 
-	switch minePass {
+	// Revisit current uploads regularly instead of eventually searching before YouTube existed.
+	switch minePass % 6 {
 	case 0:
 		// Pass 0: Best recent relevant medium & long-form videos directly on topic.
 		return []searchSpec{
@@ -156,8 +174,8 @@ func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searc
 			},
 		}
 	default:
-		// Pass 5+: Step backwards in 12-month historical windows so repeated mining never runs dry.
-		shiftYears := minePass - 3
+		// Archive passes cycle through older windows while other searches cover recent uploads.
+		shiftYears := 2 + (minePass/6)%8
 		windowEnd := now.AddDate(-shiftYears, 0, 0)
 		windowStart := windowEnd.AddDate(-1, 0, 0)
 		return []searchSpec{
@@ -181,75 +199,108 @@ func buildRotatingSearchSpecs(topic string, minePass int, now time.Time) []searc
 	}
 }
 
-// DiscoverYouTubeOutliers runs Stage 1 Track B using rotating, topic-natural YouTube searches
-// (medium + long durations to bypass Shorts upfront).
-func DiscoverYouTubeOutliers(ctx context.Context, svc *youtube.Service, topic string, minePass int) ([]Candidate, error) {
-	specs := buildRotatingSearchSpecs(topic, minePass, time.Now().UTC())
+// youtubeDiscovery retains each search's page token for the duration of a mining run.
+// Each Next call fetches one page per active search, never restarting an exhausted search.
+type youtubeDiscovery struct {
+	svc      *youtube.Service
+	cursors  []searchCursor
+	seen     map[string]bool
+	requests int
+}
 
-	var (
-		mu         sync.Mutex
-		wg         sync.WaitGroup
-		seen       = make(map[string]bool)
-		candidates []Candidate
-		errs       []error
-	)
+type searchCursor struct {
+	spec      searchSpec
+	pageToken string
+	done      bool
+}
 
-	for _, spec := range specs {
+func newYouTubeDiscovery(svc *youtube.Service, topic string, minePass int) *youtubeDiscovery {
+	d := &youtubeDiscovery{svc: svc, seen: make(map[string]bool)}
+	for _, spec := range buildRotatingSearchSpecs(topic, minePass, time.Now().UTC()) {
+		d.cursors = append(d.cursors, searchCursor{spec: spec})
+	}
+	return d
+}
+
+func (d *youtubeDiscovery) exhausted() bool {
+	for _, cursor := range d.cursors {
+		if !cursor.done {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *youtubeDiscovery) Next(ctx context.Context) ([]Candidate, error) {
+	type pageResult struct {
+		response *youtube.SearchListResponse
+		err      error
+	}
+	pages := make([]pageResult, len(d.cursors))
+	var wg sync.WaitGroup
+	for i, cursor := range d.cursors {
+		if cursor.done {
+			continue
+		}
+		d.requests++
 		wg.Add(1)
-		go func(sp searchSpec) {
+		go func(index int, cursor searchCursor) {
 			defer wg.Done()
-
-			call := svc.Search.List([]string{"id"}).
-				Q(sp.query).
-				Type("video").
-				Order(sp.order).
-				VideoDuration(sp.duration).
-				VideoEmbeddable("true").
-				RelevanceLanguage("en").
-				MaxResults(sp.maxResults).
-				Context(ctx)
-
+			sp := cursor.spec
+			call := d.svc.Search.List([]string{"id"}).
+				Q(sp.query).Type("video").Order(sp.order).
+				VideoDuration(sp.duration).VideoEmbeddable("true").
+				RelevanceLanguage("en").MaxResults(sp.maxResults).Context(ctx)
+			if cursor.pageToken != "" {
+				call = call.PageToken(cursor.pageToken)
+			}
 			if !sp.publishedAfter.IsZero() {
 				call = call.PublishedAfter(sp.publishedAfter.Format(time.RFC3339))
 			}
 			if !sp.publishedBefore.IsZero() {
 				call = call.PublishedBefore(sp.publishedBefore.Format(time.RFC3339))
 			}
-
-			resp, err := call.Do()
-			if err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-				return
-			}
-
-			mu.Lock()
-			defer mu.Unlock()
-			for _, item := range resp.Items {
-				if item.Id == nil || item.Id.VideoId == "" {
-					continue
-				}
-				vid := item.Id.VideoId
-				if seen[vid] {
-					continue
-				}
-				seen[vid] = true
-				candidates = append(candidates, Candidate{
-					VideoID:         vid,
-					DiscoverySource: "outlier",
-					DiscoveryBadge:  "Small-channel outlier",
-				})
-			}
-		}(spec)
+			pages[index].response, pages[index].err = call.Do()
+		}(i, cursor)
 	}
-
 	wg.Wait()
 
-	if len(candidates) == 0 && len(errs) > 0 {
-		return nil, fmt.Errorf("youtube search failed: %w", errs[0])
+	var candidates []Candidate
+	var firstErr error
+	for i, page := range pages {
+		if d.cursors[i].done {
+			continue
+		}
+		if page.err != nil {
+			d.cursors[i].done = true
+			if firstErr == nil {
+				firstErr = page.err
+			}
+			continue
+		}
+		d.cursors[i].pageToken = page.response.NextPageToken
+		d.cursors[i].done = page.response.NextPageToken == ""
+		for _, item := range page.response.Items {
+			if item == nil || item.Id == nil || item.Id.VideoId == "" || d.seen[item.Id.VideoId] {
+				continue
+			}
+			vid := item.Id.VideoId
+			d.seen[vid] = true
+			candidates = append(candidates, Candidate{
+				VideoID: vid, DiscoverySource: "outlier", DiscoveryBadge: "Small-channel outlier",
+			})
+		}
+	}
+	if firstErr != nil {
+		return candidates, fmt.Errorf("youtube search failed: %w", firstErr)
 	}
 	return candidates, nil
+}
+
+// DiscoverYouTubeOutliers returns the first discovery page. The miner uses the
+// stateful discovery cursor directly so it can continue when filtering leaves too few results.
+func DiscoverYouTubeOutliers(ctx context.Context, svc *youtube.Service, topic string, minePass int) ([]Candidate, error) {
+	return newYouTubeDiscovery(svc, topic, minePass).Next(ctx)
 }
 
 // FetchVideoAndChannelMetadata batches videos.list and channels.list calls (50 IDs per request)

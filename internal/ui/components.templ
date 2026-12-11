@@ -227,17 +227,17 @@ templ WorkspaceShell(data PageData) {
 				<!-- Audit Batch Size Toggle -->
 				<div class="flex items-center gap-2.5">
 					<label for="batch-size-select" class="text-xs font-medium uppercase tracking-wider text-zinc-400">
-						Batch
+						Results
 					</label>
 					<select
 						id="batch-size-select"
 						name="batch_size"
-						title="Max videos audited per Mine click"
+						title="Target verified videos per click; rejected candidates are replaced within search and time limits"
 						class="rounded-xl border border-zinc-700/80 bg-[#0f0f0f] px-3 py-1.5 text-sm text-zinc-100 outline-none transition focus:border-red-500 cursor-pointer"
 					>
 						for _, size := range []int{10, 15, 20} {
 							<option value={ strconv.Itoa(size) } selected?={ data.Filter.BatchSize == size }>
-								{ fmt.Sprintf("%d / click", size) }
+								{ fmt.Sprintf("Up to %d / click", size) }
 							</option>
 						}
 					</select>
@@ -256,14 +256,11 @@ templ WorkspaceShell(data PageData) {
 					<span>Saved</span>
 				</button>
 			</div>
-			<!-- Mine New Videos Button with HTMX Loading Indicator -->
+			<!-- Live mining starts a streaming request; existing cards stay interactive. -->
 			<button
 				type="button"
-				hx-post="/mine"
-				hx-include="#filter-form"
-				hx-target="#workspace-shell"
-				hx-swap="innerHTML"
-				hx-disabled-elt="this"
+				data-mine-start
+				aria-busy="false"
 				class="inline-flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2 text-sm font-semibold text-white shadow-lg shadow-red-900/30 transition hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
 			>
 				<span class="hide-on-request inline-flex items-center gap-2">
@@ -278,14 +275,14 @@ templ WorkspaceShell(data PageData) {
 						<circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
 						<path class="opacity-90" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
 					</svg>
-					<span>Auditing (Stages 1–3)…</span>
+					<span>Mining…</span>
 				</span>
 			</button>
 		</form>
 	</section>
 
 	<!-- Mine Status Banner Target -->
-	<div id="mine-status">
+	<div id="mine-status" role="status" aria-live="polite">
 		if data.MineStatus != nil {
 			@MineStatusBanner(*data.MineStatus)
 		}
@@ -326,12 +323,12 @@ templ FeedSection(data PageData) {
 	<div class="space-y-4">
 		<div class="flex items-center justify-between text-xs text-zinc-400">
 			<span>
-				Showing <strong class="text-zinc-200">{ strconv.Itoa(len(data.Videos)) }</strong> human-verified videos for <strong class="text-zinc-200">{ data.ActiveTopicName() }</strong>
+				Showing <strong id="video-count" class="text-zinc-200">{ strconv.Itoa(len(data.Videos)) }</strong> human-verified videos for <strong class="text-zinc-200">{ data.ActiveTopicName() }</strong>
 			</span>
 		</div>
 
 		if len(data.Videos) == 0 {
-			<div class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#141414] px-6 py-16 text-center">
+			<div id="feed-empty" class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-800 bg-[#141414] px-6 py-16 text-center">
 				<div class="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-zinc-800/80 text-zinc-400">
 					<svg class="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
 						<polygon points="23 7 16 12 23 17 23 7"></polygon>
@@ -355,18 +352,18 @@ templ FeedSection(data PageData) {
 					</p>
 				}
 			</div>
-		} else {
-			<div class="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-				for _, video := range data.Videos {
-					@VideoCard(video)
-				}
-			</div>
 		}
+		<div id="video-grid" class="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+			for _, video := range data.Videos {
+				@VideoCard(video)
+			}
+		</div>
 	</div>
 }
 
 templ VideoCard(v db.Video) {
 	<article
+		id={ "video-card-" + v.ID }
 		data-channel-id={ v.ChannelID }
 		class="group flex flex-col overflow-hidden rounded-2xl border border-zinc-800/90 bg-[#161616] transition hover:border-zinc-700 hover:bg-[#1a1a1a]"
 	>

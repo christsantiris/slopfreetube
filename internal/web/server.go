@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"slopfreetube/internal/config"
 	"slopfreetube/internal/db"
@@ -16,23 +17,30 @@ import (
 	"slopfreetube/internal/ui"
 )
 
+type videoMiner interface {
+	RunFullPipeline(context.Context, pipeline.MineRequest) (pipeline.MineResult, error)
+}
+
 // Server wires HTTP routes, SQLite persistence, and templ/HTMX UI rendering.
 type Server struct {
-	cfg       config.Config
-	store     *db.Store
-	miner     *pipeline.Miner
-	staticDir string
-	mux       *http.ServeMux
+	cfg          config.Config
+	store        *db.Store
+	miner        videoMiner
+	staticDir    string
+	mux          *http.ServeMux
+	miningMu     sync.Mutex
+	miningTopics map[int64]bool
 }
 
 // NewServer constructs the HTTP router and registers all SlopFreeTube endpoints.
 func NewServer(cfg config.Config, store *db.Store, staticDir string) *Server {
 	s := &Server{
-		cfg:       cfg,
-		store:     store,
-		miner:     pipeline.NewMiner(cfg, store),
-		staticDir: staticDir,
-		mux:       http.NewServeMux(),
+		cfg:          cfg,
+		store:        store,
+		miner:        pipeline.NewMiner(cfg, store),
+		staticDir:    staticDir,
+		mux:          http.NewServeMux(),
+		miningTopics: make(map[int64]bool),
 	}
 	s.routes()
 	return s
@@ -371,8 +379,16 @@ func (s *Server) handleResetAll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	filter := s.parseFilter(r)
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stream := newMineStream(ctx, w, r, cancel)
 
 	renderWithStatus := func(status ui.MineStatus) {
+		if stream != nil {
+			stream.render(mineEvent{Type: "status"}, ui.MineStatusBanner(status))
+			stream.send(mineEvent{Type: "done"})
+			return
+		}
 		data, err := s.buildPageData(r.Context(), filter, "", &status)
 		if err != nil {
 			http.Error(w, "failed to reload workspace", http.StatusInternalServerError)
@@ -418,11 +434,54 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := s.miner.RunFullPipeline(r.Context(), pipeline.MineRequest{
+	// Avoid overlapping searches for the same topic across tabs or repeat clicks.
+	s.miningMu.Lock()
+	alreadyMining := s.miningTopics[targetTopic.ID]
+	if !alreadyMining {
+		s.miningTopics[targetTopic.ID] = true
+	}
+	s.miningMu.Unlock()
+	if alreadyMining {
+		renderWithStatus(ui.MineStatus{Kind: "info", Title: "Mining is already running for this topic", Detail: "Let the current search finish before starting another."})
+		return
+	}
+	defer func() {
+		s.miningMu.Lock()
+		delete(s.miningTopics, targetTopic.ID)
+		s.miningMu.Unlock()
+	}()
+
+	filter.SavedOnly = false
+	var onProgress func(pipeline.MineProgress)
+	if stream != nil {
+		status := miningProgressStatus(targetTopic.Name, pipeline.MineProgress{TargetResults: filter.BatchSize})
+		data, err := s.buildPageData(ctx, filter, "", &status)
+		if err != nil {
+			renderWithStatus(ui.MineStatus{Kind: "error", Title: "Could not load the feed", Detail: "Refresh the page and try mining again."})
+			return
+		}
+		if !stream.render(mineEvent{Type: "workspace"}, ui.WorkspaceShell(data)) {
+			return
+		}
+		onProgress = func(progress pipeline.MineProgress) {
+			if v := progress.Video; v != nil {
+				// A channel may have been hidden while its audit was in flight.
+				hidden, err := s.store.HiddenChannelIDs(ctx)
+				if err == nil && !hidden[v.ChannelID] {
+					stream.render(mineEvent{Type: "video", VideoID: v.ID, TopicID: v.TopicID,
+						SubscriberCount: v.SubscriberCount, DurationSeconds: v.DurationSeconds}, ui.VideoCard(*v))
+				}
+			}
+			stream.render(mineEvent{Type: "status"}, ui.MineStatusBanner(miningProgressStatus(targetTopic.Name, progress)))
+		}
+	}
+
+	result, err := s.miner.RunFullPipeline(ctx, pipeline.MineRequest{
 		Topic:              targetTopic,
 		MaxSubs:            filter.MaxSubs,
 		MinDurationSeconds: filter.MinMinutes * 60,
 		MaxResults:         filter.BatchSize,
+		OnProgress:         onProgress,
 	})
 	if err != nil {
 		renderWithStatus(ui.MineStatus{
@@ -445,22 +504,23 @@ func (s *Server) handleMine(w http.ResponseWriter, r *http.Request) {
 	}
 
 	detail := fmt.Sprintf(
-		"Pass #%d • Stage 1: %d off-platform + %d YouTube = %d unique. Stage 2: skipped %d already seen, dropped %d over %s, %d Shorts/short (< %d min), %d content farms, %d hidden → %d new shortlisted. Stage 3 (%s): audited %d → dropped %d AI/stock slop, %d off-topic → added %d new human-verified videos!",
+		"Pass #%d • Stage 1: %d off-platform + %d YouTube = %d unique. Stage 2: skipped %d already seen, dropped %d over %s, %d Shorts/short (< %d min), %d content farms, %d hidden → %d new shortlisted. Stage 3 (%s): audited %d (%d failed) → dropped %d AI/stock slop, %d off-topic → added %d new human-verified videos!",
 		st.MinePass+1,
 		st.TrackACount, st.TrackBCount, st.UniqueCandidates,
 		st.DroppedAlreadySeen,
 		st.DroppedOverSubs, ui.FormatSubscribers(filter.MaxSubs),
 		st.DroppedTooShort, filter.MinMinutes,
 		st.DroppedContentFarm, st.DroppedHidden, st.Stage2Survivors,
-		auditModel, st.AuditedCount, st.DroppedAISlop, st.DroppedOffTopic, st.SavedCount,
+		auditModel, st.AuditedCount, st.AuditFailed, st.DroppedAISlop, st.DroppedOffTopic, st.SavedCount,
 	)
+
+	detail += fmt.Sprintf(" Searched %d pages; verified %d of up to %d requested results. %s", st.SearchRequests, st.SavedCount, st.TargetResults, st.StopReason)
 
 	kind := "success"
 	title := fmt.Sprintf("Added %d new verified videos for %q (Dropped %d slop, %d off-topic)", st.SavedCount, targetTopic.Name, st.DroppedAISlop, st.DroppedOffTopic)
 	if st.SavedCount == 0 {
 		kind = "info"
 		title = fmt.Sprintf("No new human-verified videos added on Pass #%d for %q", st.MinePass+1, targetTopic.Name)
-		detail += " Click Mine New Videos again to explore the next search window, or adjust your Max Subs slider."
 	}
 
 	// Ensure SavedOnly is turned off so newly mined videos are visible right away.

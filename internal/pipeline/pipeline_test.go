@@ -141,7 +141,7 @@ func TestRotatingSearchSpecsAreTopicNatural(t *testing.T) {
 	pass4 := buildRotatingSearchSpecs("buying a business", 4, now)
 	pass5 := buildRotatingSearchSpecs("buying a business", 5, now)
 
-	if len(pass0) != 2 || pass0[0].query != "buying a business" || pass0[0].order != "relevance" {
+	if len(pass0) != 4 || pass0[0].query != "buying a business" || pass0[0].order != "relevance" {
 		t.Fatalf("unexpected pass 0 specs: %+v", pass0)
 	}
 	if pass1[0].query != "buying a business" || pass1[0].publishedBefore.IsZero() {
@@ -149,6 +149,18 @@ func TestRotatingSearchSpecsAreTopicNatural(t *testing.T) {
 	}
 	if pass4[0].query != `"buying a business"` {
 		t.Fatalf("expected pass 4 to use exact quoted phrase, got %q", pass4[0].query)
+	}
+	for _, spec := range pass0 {
+		if spec.maxResults != 50 {
+			t.Fatalf("expected full search pages, got %+v", spec)
+		}
+	}
+	if pass0[2].order != "date" || pass0[2].query != "buying a business" {
+		t.Fatalf("expected fresh uploads alongside relevance searches: %+v", pass0)
+	}
+	pass60 := buildRotatingSearchSpecs("travel", 60, now)
+	if pass60[0].order != "relevance" || !pass60[0].publishedBefore.IsZero() {
+		t.Fatalf("expected repeated passes to revisit current videos: %+v", pass60)
 	}
 	if pass5[0].publishedBefore.IsZero() {
 		t.Fatalf("expected pass 5+ to shift historical window with publishedBefore")

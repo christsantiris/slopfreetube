@@ -128,6 +128,18 @@ func AuditShortlist(
 	shortlist []db.Video,
 	maxWorkers int,
 ) ([]db.Video, AuditBatchStats, error) {
+	return AuditShortlistWithProgress(ctx, apiKey, primaryModel, topicName, shortlist, maxWorkers, nil)
+}
+
+// AuditShortlistWithProgress calls onVerified as each passing audit completes,
+// without waiting for slower workers. The callback runs serially on the collector.
+func AuditShortlistWithProgress(
+	ctx context.Context,
+	apiKey, primaryModel, topicName string,
+	shortlist []db.Video,
+	maxWorkers int,
+	onVerified func(db.Video),
+) ([]db.Video, AuditBatchStats, error) {
 	stats := AuditBatchStats{
 		RejectedReasons: make(map[string]string),
 	}
@@ -145,6 +157,22 @@ func AuditShortlist(
 	if err != nil {
 		return nil, stats, fmt.Errorf("create genai audit client: %w", err)
 	}
+
+	return auditVideos(ctx, primaryModel, shortlist, maxWorkers, onVerified,
+		func(videoCtx context.Context, model string, video db.Video) (SlopAuditVerdict, string, error) {
+			return auditSingleVideo(videoCtx, client, model, topicName, video)
+		})
+}
+
+func auditVideos(
+	ctx context.Context,
+	primaryModel string,
+	shortlist []db.Video,
+	maxWorkers int,
+	onVerified func(db.Video),
+	audit func(context.Context, string, db.Video) (SlopAuditVerdict, string, error),
+) ([]db.Video, AuditBatchStats, error) {
+	stats := AuditBatchStats{RejectedReasons: make(map[string]string)}
 
 	if maxWorkers <= 0 {
 		maxWorkers = 4
@@ -181,7 +209,7 @@ func AuditShortlist(
 				modelMu.RUnlock()
 
 				videoCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				verdict, usedModel, auditErr := auditSingleVideo(videoCtx, client, startModel, topicName, v)
+				verdict, usedModel, auditErr := audit(videoCtx, startModel, v)
 				cancel()
 
 				if auditErr != nil {
@@ -229,17 +257,14 @@ func AuditShortlist(
 	}()
 
 	ordered := make([]*db.Video, len(shortlist))
-	var warnMu sync.Mutex
 
 	for res := range results {
 		if res.err != nil {
 			stats.AuditFailed++
 			log.Printf("Stage 3 audit failed for [%s] %q: %v", res.video.ID, res.video.Title, res.err)
-			warnMu.Lock()
 			if len(stats.Warnings) < 3 {
 				stats.Warnings = append(stats.Warnings, fmt.Sprintf("Skipped %q during Stage 3 (%s)", truncateTitle(res.video.Title, 42), summarizeAuditErr(res.err)))
 			}
-			warnMu.Unlock()
 			continue
 		}
 
@@ -261,6 +286,9 @@ func AuditShortlist(
 
 		vCopy := res.video
 		ordered[res.index] = &vCopy
+		if onVerified != nil {
+			onVerified(vCopy)
+		}
 	}
 
 	verified := make([]db.Video, 0, len(shortlist))
